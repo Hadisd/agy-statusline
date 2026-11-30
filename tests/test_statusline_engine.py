@@ -418,5 +418,138 @@ class OrchestratorDisplayTest(unittest.TestCase):
                 self.assertNotIn("🎼", plain)
 
 
+def _render(size, payload):
+    output = io.StringIO()
+    with redirect_stdout(output):
+        statusline_engine.RENDERERS[size](payload)
+    raw = output.getvalue()
+    return raw, re.sub(r"\x1b\[[0-9;]*[mK]", "", raw)
+
+
+class AgentModeBadgeTest(unittest.TestCase):
+    def test_default_auto_mode_stays_quiet_but_switched_modes_show(self):
+        for mode, badge, large in (
+            ("auto", None, "🎯 Mode: AUTO"),
+            ("default", None, "🎯 Mode: DEFAULT"),
+            ("", None, "🎯 Mode: DEFAULT"),
+            ("plan", "🎯 PLAN", "🎯 Mode: PLAN"),
+            ("accept-edits", "🎯 ACCEPT-EDITS", "🎯 Mode: ACCEPT-EDITS"),
+        ):
+            payload = {"model": "Gemini 4 Hydrogen (High)", "cycle_mode": mode}
+            for size in ("small", "medium"):
+                with self.subTest(mode=mode, size=size):
+                    plain = _render(size, payload)[1]
+                    if badge:
+                        self.assertIn(badge, plain)
+                    else:
+                        self.assertNotIn("🎯", plain)
+            with self.subTest(mode=mode, size="large"):
+                self.assertIn(large, _render("large", payload)[1])
+
+
+class ResetDayTest(unittest.TestCase):
+    def test_no_weekday_without_a_pending_reset(self):
+        now = 1800000000.0
+        future = now + 3 * 86400
+        with patch.object(statusline_engine.time, "time", return_value=now):
+            for value in (
+                "1970-01-01T00:00:00Z",
+                datetime.fromtimestamp(now - 60, timezone.utc).isoformat(),
+                "not a time", 0, -5, None, True,
+            ):
+                with self.subTest(value=value):
+                    self.assertEqual("", statusline_engine.format_reset_day(value))
+            expected = time.strftime("%a", time.localtime(future))
+            self.assertEqual(
+                expected,
+                statusline_engine.format_reset_day(datetime.fromtimestamp(future, timezone.utc).isoformat()),
+            )
+            self.assertEqual(expected, statusline_engine.format_reset_day(3 * 86400))
+
+    def test_unused_quota_group_renders_without_a_reset_day(self):
+        # agy's /usage reports a group nobody has used yet with an epoch reset.
+        untouched = {"remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z", "reset_in_seconds": 0}
+        payload = {
+            "model": {"display_name": "Claude Sonnet 4.5"},
+            "quota": {"3p-weekly": dict(untouched), "3p-5h": dict(untouched)},
+        }
+        for size in ("small", "medium", "large"):
+            with self.subTest(size=size):
+                weekly = re.search(r"7D[^│\n]*", _render(size, payload)[1]).group()
+                self.assertIn("0%", weekly)
+                self.assertNotIn("(", weekly)
+
+        future = time.time() + 3 * 86400
+        payload["quota"]["3p-weekly"]["reset_time"] = datetime.fromtimestamp(future, timezone.utc).isoformat()
+        weekly = re.search(r"7D[^│\n]*", _render("small", payload)[1]).group()
+        self.assertIn(f"({time.strftime('%a', time.localtime(future))})", weekly)
+
+
+class AutoShrinkTest(unittest.TestCase):
+    def test_terminal_width_from_agy_wins_over_probing(self):
+        with patch.object(statusline_engine, "get_terminal_width", return_value=200) as probe:
+            for size, width, expected in (
+                ("large", 80, "medium"), ("large", 60, "small"),
+                ("medium", 40, "micro"), ("small", 120, "small"),
+            ):
+                with self.subTest(size=size, width=width):
+                    self.assertEqual(expected, statusline_engine.maybe_shrink(size, width))
+            probe.assert_not_called()
+            for missing in (None, 0, -1, "60", True):
+                with self.subTest(width=missing):
+                    self.assertEqual("large", statusline_engine.maybe_shrink("large", missing))
+            self.assertEqual(5, probe.call_count)
+
+    def test_main_shrinks_to_the_width_agy_sends(self):
+        payload = {"model": "Gemini 4 Hydrogen (High)", "terminal_width": 60}
+        output = io.StringIO()
+        with patch.dict(os.environ, {"AGY_STATUSLINE_LIVE_QUOTA": "0"}), patch.object(
+            statusline_engine, "get_terminal_width", return_value=200
+        ), patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), patch.object(
+            sys, "argv", ["statusline_engine.py", "--size", "large"]
+        ), redirect_stdout(output):
+            os.environ.pop("AGY_STATUSLINE_NO_AUTOSHRINK", None)
+            statusline_engine.main()
+        plain = re.sub(r"\x1b\[[0-9;]*[mK]", "", output.getvalue())
+        self.assertEqual(2, len(plain.splitlines()))
+        self.assertIn("🧠 Ctx", plain)
+
+
+class BankedResetsTest(unittest.TestCase):
+    def test_usable_resets_show_in_green_with_count(self):
+        payload = {
+            "model": "Gemini 4 Hydrogen (High)",
+            "banked_resets": {"total_remaining": 2, "claimable_count": 1, "soonest_expire_time": "2026-12-10T00:00:00Z"},
+        }
+        green, reset = statusline_engine.BOLD + statusline_engine.C_GREEN, statusline_engine.RESET
+        for size, expected in (
+            ("small", f"{green}🎫2{reset}"),
+            ("medium", f"{green}🎫 2 resets{reset}"),
+            ("large", f"{green}🎫 2 resets{reset} (1 usable)"),
+        ):
+            with self.subTest(size=size):
+                self.assertIn(expected, _render(size, payload)[0])
+        self.assertNotIn("🎫", _render("micro", payload)[1])
+
+    def test_large_keeps_resets_off_its_full_quota_line(self):
+        payload = {"model": "Gemini 4 Hydrogen (High)", "banked_resets": {"total_remaining": 1, "claimable_count": 1}}
+        lines = _render("large", payload)[1].splitlines()
+        self.assertIn("🧠 Context Window", lines[2])
+        self.assertIn("🎫 1 reset (1 usable)", lines[2])
+        self.assertNotIn("🎫", lines[3])
+
+    def test_held_resets_stay_dim_until_claimable_and_none_hide(self):
+        held = {"model": "Gemini 4 Hydrogen (High)", "banked_resets": {"total_remaining": 1, "claimable_count": 0}}
+        self.assertIn(f"{statusline_engine.C_SUBTEXT}🎫1{statusline_engine.RESET}", _render("small", held)[0])
+        large = _render("large", held)[1]
+        self.assertIn("🎫 1 reset", large)
+        self.assertNotIn("usable", large)
+        for banked in (None, {}, {"total_remaining": 0, "claimable_count": 0}, {"total_remaining": "2"}, "bad"):
+            for size in statusline_engine.RENDERERS:
+                with self.subTest(banked=banked, size=size):
+                    payload = {"model": "Gemini 4 Hydrogen (High)", "banked_resets": banked}
+                    self.assertNotIn("🎫", _render(size, payload)[1])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -143,6 +143,11 @@ def mode_color(mode: str) -> str:
         return BOLD + C_GREEN
     return BOLD + C_PEACH
 
+# Modes the compact layouts leave unmarked: the 🎯 badge flags a mode you
+# switched to (plan, accept-edits). agy's default Agent Mode has been "auto"
+# since 1.5.7 (older versions sent "" for Default); large still names it.
+_QUIET_MODES = {"", "auto", "default"}
+
 def _warn_icon(pct: float, threshold: float = 90.0) -> str:
     return " ⚠️" if pct >= threshold else ""
 
@@ -164,16 +169,23 @@ def format_time_remaining(seconds: Optional[int]) -> str:
     return f"{minutes}m"
 
 def format_reset_day(reset_iso_or_seconds: Any) -> str:
-    if isinstance(reset_iso_or_seconds, (int, float)):
-        reset_time = time.time() + reset_iso_or_seconds
-        return time.strftime("%a", time.localtime(reset_time))
-    elif isinstance(reset_iso_or_seconds, str):
-        try:
-            dt = datetime.fromisoformat(reset_iso_or_seconds.replace('Z', '+00:00'))
-            return dt.strftime("%a")
-        except Exception:
-            pass
-    return "Mon"
+    """Local weekday of the next reset, or "" when none is pending.
+
+    agy's /usage gives a quota group you haven't used yet a reset time of the
+    Unix epoch (1970-01-01T00:00:00Z). That, like any past or unparseable
+    value, means no reset is pending, so it must not render as a weekday.
+    """
+    now = time.time()
+    try:
+        if isinstance(reset_iso_or_seconds, str):
+            when = datetime.fromisoformat(reset_iso_or_seconds.replace("Z", "+00:00")).timestamp()
+        elif isinstance(reset_iso_or_seconds, (int, float)) and not isinstance(reset_iso_or_seconds, bool):
+            when = now + reset_iso_or_seconds
+        else:
+            return ""
+        return time.strftime("%a", time.localtime(when)) if when > now else ""
+    except (ValueError, OverflowError, OSError):
+        return ""
 
 def _quota_pct(bucket: Dict[str, Any]) -> float:
     if "used_percentage" in bucket:
@@ -191,6 +203,28 @@ def _quota_text(bucket: Dict[str, Any]) -> str:
 
 def _quota_bar(bucket: Dict[str, Any], width: int, kind: str) -> str:
     return generate_bar(_quota_pct(bucket), width, kind) if bucket else f"{C_SUBTEXT}{'─' * width}{RESET}"
+
+def _banked_resets(data: Dict[str, Any], *, size: str) -> str:
+    """agy's banked quota resets: redeeming one refills a quota group to 100%.
+
+    Shown only while you hold one: green once one can be claimed now (agy
+    allows that only past a usage threshold), dimmed until then. Counts are
+    uses: agy sums each reset's remaining uses into both totals. Kept short
+    (expiry lives in /usage) so no layout outgrows its auto-shrink width.
+    """
+    banked = _safe_dict(data.get("banked_resets"))
+    total, usable = (
+        n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
+        for n in (banked.get("total_remaining"), banked.get("claimable_count"))
+    )
+    held = max(total, usable)
+    if not held:
+        return ""
+    color = BOLD + C_GREEN if usable else C_SUBTEXT
+    if size == "small":
+        return f"{color}🎫{held}{RESET}"
+    text = f"{color}🎫 {held} reset{'s' if held != 1 else ''}{RESET}"
+    return text + (f" ({usable} usable)" if usable and size == "large" else "")
 
 def find_quota_buckets(data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Finds the weekly and five-hour quota buckets for the active model's group.
@@ -380,7 +414,10 @@ def read_stdin_json() -> Dict[str, Any]:
         try:
             raw = sys.stdin.read()
             if raw and raw.strip():
-                return json.loads(raw)
+                data = json.loads(raw)
+                # main() reads fields before its render guard; a non-object
+                # payload must not crash the prompt line there.
+                return data if isinstance(data, dict) else {}
         except Exception:
             pass
     return {}
@@ -452,7 +489,8 @@ def resolve_execution_mode(data: Dict[str, Any]) -> str:
 
     Antigravity CLI exposes this as top-level "cycle_mode" (confirmed via
     manager.go SetCycleMode / statusline_debug capture: values seen are
-    "plan", "accept-edits", and "" for default). "execution_mode" is a
+    "auto" (the default Agent Mode since agy 1.5.7), "plan", "accept-edits",
+    and "" for the older Default mode). "execution_mode" is a
     separate, unrelated field (reasoning speed: planning/fast) and is only
     used as a last-resort fallback below for older CLI versions.
     """
@@ -646,7 +684,7 @@ def render_small(data: Dict[str, Any]):
     model_disp = f"{_model_icon(data)} {BOLD}{C_TEAL}{model_name}{RESET}{state_str}"
 
     exec_mode = resolve_execution_mode(data)
-    mode_disp = f"{mode_color(exec_mode)}🎯 {exec_mode.upper()}{RESET}" if exec_mode else ""
+    mode_disp = f"{mode_color(exec_mode)}🎯 {exec_mode.upper()}{RESET}" if exec_mode not in _QUIET_MODES else ""
 
     cwd = _safe_dict(data.get("workspace")).get("current_dir") or data.get("cwd") or os.getcwd()
     dir_path = format_dir_path(cwd, max_len=40)
@@ -683,11 +721,12 @@ def render_small(data: Dict[str, Any]):
     f_disp = f"{C_LAVENDER}5H{RESET} {_quota_bar(f_data, 10, '5h')} {BOLD}\033[38;2;{fr};{fg};{fb}m{_quota_text(f_data)}{RESET}{_warn_icon(f_pct)}" + (f" ({f_reset})" if f_reset else "")
 
     w_pct = _quota_pct(w_data) if w_data else 0.0
-    w_reset = format_reset_day(w_data.get("reset_time") or w_data.get("reset_in_seconds")) if (w_data.get("reset_time") or w_data.get("reset_in_seconds")) else ""
+    w_reset = format_reset_day(w_data.get("reset_time") or w_data.get("reset_in_seconds"))
     wr, wg, wb = get_7d_color(w_pct)
     w_disp = f"{C_YELLOW}7D{RESET} {_quota_bar(w_data, 10, '7d')} {BOLD}\033[38;2;{wr};{wg};{wb}m{_quota_text(w_data)}{RESET}{_warn_icon(w_pct)}" + (f" ({w_reset})" if w_reset else "")
 
-    line2 = f" {sep} ".join([ctx_disp, f_disp, w_disp, f"{C_SUBTEXT}🕒 {time.strftime('%H:%M:%S')}{RESET}"])
+    banked = _banked_resets(data, size="small")
+    line2 = f" {sep} ".join(filter(None, [ctx_disp, f_disp, w_disp, banked, f"{C_SUBTEXT}🕒 {time.strftime('%H:%M:%S')}{RESET}"]))
     print(f"{line1}{CLR}\n{line2}{CLR}")
 
 def render_medium(data: Dict[str, Any]):
@@ -697,7 +736,7 @@ def render_medium(data: Dict[str, Any]):
     model_disp = f"{_model_icon(data)} {BOLD}{C_TEAL}{model_name}{RESET}{state_str}"
 
     exec_mode = resolve_execution_mode(data)
-    mode_disp = f" {sep} 🎯 {mode_color(exec_mode)}{exec_mode.upper()}{RESET}" if exec_mode else ""
+    mode_disp = f" {sep} 🎯 {mode_color(exec_mode)}{exec_mode.upper()}{RESET}" if exec_mode not in _QUIET_MODES else ""
 
     tasks = data.get("task_count", 0)
     artifacts = data.get("artifact_count", 0)
@@ -730,11 +769,12 @@ def render_medium(data: Dict[str, Any]):
     f_disp = f"{C_LAVENDER}5H{RESET} {_quota_bar(f_data, 10, '5h')} {BOLD}\033[38;2;{fr};{fg};{fb}m{_quota_text(f_data)}{RESET}{_warn_icon(f_pct)}" + (f" ({f_reset})" if f_reset else "")
 
     w_pct = _quota_pct(w_data) if w_data else 0.0
-    w_reset = format_reset_day(w_data.get("reset_time") or w_data.get("reset_in_seconds")) if (w_data.get("reset_time") or w_data.get("reset_in_seconds")) else ""
+    w_reset = format_reset_day(w_data.get("reset_time") or w_data.get("reset_in_seconds"))
     wr, wg, wb = get_7d_color(w_pct)
     w_disp = f"{C_YELLOW}7D{RESET} {_quota_bar(w_data, 10, '7d')} {BOLD}\033[38;2;{wr};{wg};{wb}m{_quota_text(w_data)}{RESET}{_warn_icon(w_pct)}" + (f" ({w_reset})" if w_reset else "")
 
-    line3 = f" {sep} ".join([ctx_disp, f_disp, w_disp, f"{C_SUBTEXT}🕒 {time.strftime('%H:%M:%S')}{RESET}"])
+    banked = _banked_resets(data, size="medium")
+    line3 = f" {sep} ".join(filter(None, [ctx_disp, f_disp, w_disp, banked, f"{C_SUBTEXT}🕒 {time.strftime('%H:%M:%S')}{RESET}"]))
     print(f"{line1}{CLR}\n{line2}{CLR}\n{line3}{CLR}")
 
 def render_large(data: Dict[str, Any]):
@@ -796,6 +836,10 @@ def render_large(data: Dict[str, Any]):
 
     ctx_bar = generate_bar(ctx_pct, 20, "ctx")
     line3 = f"🧠 Context Window: {BOLD}\033[38;2;{cr};{cg};{cb}m{ctx_pct:.1f}%{RESET}{_warn_icon(ctx_pct)} [{ctx_bar}] ({used_k} / {size_m} tokens)"
+    # The quota line already fills large's 100-column budget; this one has room.
+    banked = _banked_resets(data, size="large")
+    if banked:
+        line3 += f" {sep} {banked}"
 
     w_data, f_data = find_quota_buckets(data)
 
@@ -805,7 +849,7 @@ def render_large(data: Dict[str, Any]):
     f_disp = f"⏱️ 5H Quota: {BOLD}\033[38;2;{fr};{fg};{fb}m{_quota_text(f_data)}{RESET}{_warn_icon(f_pct)} [{_quota_bar(f_data, 12, '5h')}]" + (f" ({f_reset})" if f_reset else "")
 
     w_pct = _quota_pct(w_data) if w_data else 0.0
-    w_reset = format_reset_day(w_data.get("reset_time") or w_data.get("reset_in_seconds")) if (w_data.get("reset_time") or w_data.get("reset_in_seconds")) else ""
+    w_reset = format_reset_day(w_data.get("reset_time") or w_data.get("reset_in_seconds"))
     wr, wg, wb = get_7d_color(w_pct)
     w_disp = f"📅 7D Quota: {BOLD}\033[38;2;{wr};{wg};{wb}m{_quota_text(w_data)}{RESET}{_warn_icon(w_pct)} [{_quota_bar(w_data, 12, '7d')}]" + (f" ({w_reset})" if w_reset else "")
 
@@ -868,13 +912,16 @@ def get_terminal_width(default: int = 200) -> int:
     except Exception:
         return default
 
-def maybe_shrink(size: str) -> str:
+def maybe_shrink(size: str, width: Any = None) -> str:
     """Auto-downgrade to a narrower layout if the terminal can't fit the
     configured one, so a wide layout doesn't wrap/break in a narrow pane.
+    `width` is the payload's "terminal_width", the real width agy reports;
+    older versions don't send it, so the terminal is probed instead.
     Thresholds are a rough heuristic (not an exact rendered-width
     measurement), tuned to each layout's roughly-fixed-width content.
     """
-    width = get_terminal_width()
+    if isinstance(width, bool) or not isinstance(width, int) or width <= 0:
+        width = get_terminal_width()
     idx = _SHRINK_ORDER.index(size)
     for candidate in _SHRINK_ORDER[idx:]:
         if width >= _SIZE_MIN_WIDTH[candidate]:
@@ -931,6 +978,7 @@ def selftest() -> bool:
             "artifact_count": 2, "task_count": 1,
             "context_window": {"used_percentage": 92},
             "quota": _LIVE_QUOTA,
+            "banked_resets": {"total_remaining": 2, "claimable_count": 1, "soonest_expire_time": "2026-12-10T00:00:00Z"},
         },
         {"model": "bare-string-model", "agent_state": "thinking"},
     ]
@@ -973,10 +1021,9 @@ def main():
         sys.exit(0 if selftest() else 1)
 
     size = canonical_size(size)
-    if "--no-autoshrink" not in sys.argv and os.environ.get("AGY_STATUSLINE_NO_AUTOSHRINK") != "1":
-        size = maybe_shrink(size)
-
     data = read_stdin_json()
+    if "--no-autoshrink" not in sys.argv and os.environ.get("AGY_STATUSLINE_NO_AUTOSHRINK") != "1":
+        size = maybe_shrink(size, data.get("terminal_width"))
     apply_live_quota(data)
 
     try:

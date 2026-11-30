@@ -43,11 +43,11 @@ Restart `agy` afterward. Re-running swaps the previous install (settings backed 
 | `medium` | 3 | Balanced layout with brand, state, path & quota |
 | `large` | 4 | Full detail: token numbers & quota bars |
 
-**Auto-shrinks** large→medium→small→micro if the terminal's too narrow (heuristic, via `/dev/tty`). Disable with `--no-autoshrink` / `AGY_STATUSLINE_NO_AUTOSHRINK=1`.
+**Auto-shrinks** large→medium→small→micro if the terminal's too narrow (heuristic, using the `terminal_width` agy reports, or `/dev/tty` on versions that don't send it). Disable with `--no-autoshrink` / `AGY_STATUSLINE_NO_AUTOSHRINK=1`.
 
 ## What it shows
 
-🤖 model (`🎼` for Orchestrator, compact in `micro`/`small`/`medium`, e.g., `🎼 Orchestrator · Neon`) · 🎯 permission mode (plan/accept-edits) · 📂 path · 🌿 git branch + dirty status · 📄/⚙️ artifact & task counts · 🧠 context window · 5H/7D quota bars (scoped to the active model's group) · ⚠️ once any of those crosses 90%.
+🤖 model (`🎼` for Orchestrator, compact in `micro`/`small`/`medium`, e.g., `🎼 Orchestrator · Neon`) · 🎯 permission mode (plan/accept-edits; agy's default Auto mode is named only in `large`) · 📂 path · 🌿 git branch + dirty status · 📄/⚙️ artifact & task counts · 🧠 context window · 5H/7D quota bars (scoped to the active model's group) · ⚠️ once any of those crosses 90% · 🎫 banked quota resets you hold (not in `micro`; green once one can be used now).
 
 Choose an effort style during installation:
 
