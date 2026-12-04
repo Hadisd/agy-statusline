@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts import statusline_engine
 
@@ -106,3 +107,41 @@ class GitOptionalLocksTest(unittest.TestCase):
             statusline_engine.get_git_status(str(repo))
             self.assertEqual(before, index.read_bytes())
             self.assertFalse((repo / ".git" / "index.lock").exists())
+
+    def test_single_git_call_handles_unborn_branch_detached_head_and_non_repo(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            non_repo = root / "plain"
+            non_repo.mkdir()
+            branch, git_disp, _, mod_disp = statusline_engine.get_git_status(str(non_repo))
+            self.assertEqual(("", "", ""), (branch, git_disp, mod_disp))
+
+            repo = root / "repo"
+            subprocess.run(
+                ["git", "init", "-b", "main", str(repo)],
+                capture_output=True, check=True, timeout=5,
+            )
+            real_run = statusline_engine.subprocess.run
+            with patch.object(statusline_engine.subprocess, "run", wraps=real_run) as spy:
+                branch, _, _, _ = statusline_engine.get_git_status(str(repo))
+            self.assertEqual("main", branch)
+            self.assertEqual(1, spy.call_count)
+
+            (repo / "a.txt").write_text("hi\n")
+            subprocess.run(
+                ["git", "-C", str(repo), "add", "a.txt"],
+                capture_output=True, check=True, timeout=5,
+            )
+            subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "-c", "commit.gpgsign=false", "-C", str(repo), "commit", "-m", "init"],
+                capture_output=True, check=True, timeout=5,
+            )
+            subprocess.run(
+                ["git", "-C", str(repo), "switch", "--detach", "HEAD"],
+                capture_output=True, check=True, timeout=5,
+            )
+            with patch.object(statusline_engine.subprocess, "run", wraps=real_run) as spy:
+                branch, _, _, _ = statusline_engine.get_git_status(str(repo))
+            self.assertEqual("HEAD", branch)
+            self.assertEqual(1, spy.call_count)

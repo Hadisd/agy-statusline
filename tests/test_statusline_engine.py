@@ -551,5 +551,119 @@ class BankedResetsTest(unittest.TestCase):
                     self.assertNotIn("🎫", _render(size, payload)[1])
 
 
+class UsageJsonAndDisabledQuotaTest(unittest.TestCase):
+    def test_parse_usage_json_preserves_floats_and_disabled_buckets(self):
+        raw = json.dumps({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.7506,
+                                    "reset_time": "2026-12-08T06:45:57Z",
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.7208,
+                                    "reset_time": "2026-12-04T04:43:16Z",
+                                },
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.0, "reset_time": "2026-12-08T06:45:57Z"},
+                                {"id": "3p-5h", "window": "5h", "disabled": True},
+                            ],
+                        },
+                    ]
+                },
+            },
+        })
+        quota = statusline_engine.parse_usage_json(raw)
+        self.assertAlmostEqual(0.7506, quota["gemini-weekly"]["remaining_fraction"])
+        self.assertAlmostEqual(0.7208, quota["gemini-5h"]["remaining_fraction"])
+        self.assertEqual({"disabled": True}, quota["3p-5h"])
+
+    def test_disabled_bucket_overrides_stale_session_and_renders_na(self):
+        now = time.time()
+        tsv = (
+            "Claude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-10T00:00:00Z\n"
+            "Claude and GPT models\tFive Hour Limit Remaining\tdisabled\t\n"
+        )
+        parsed = statusline_engine.parse_usage_quota(tsv)
+        self.assertEqual({"disabled": True}, parsed["3p-5h"])
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "XDG_CACHE_HOME": directory, "AGY_STATUSLINE_LIVE_QUOTA": "1",
+        }):
+            cache = statusline_engine._quota_cache_path()
+            cache.parent.mkdir(parents=True)
+            cache.write_text(json.dumps({"ts": now, "quota": parsed}))
+            payload = {
+                "model": {"display_name": "Claude Opus 5.5 (High)"},
+                "quota": {
+                    "3p-5h": {"remaining_fraction": 0.05, "reset_in_seconds": 3600},
+                    "five_hour_3p": {"remaining_fraction": 0.05, "reset_in_seconds": 3600},
+                    "3p-weekly": {"remaining_fraction": 0.5},
+                },
+            }
+            statusline_engine.apply_live_quota(payload)
+            for size in statusline_engine.RENDERERS:
+                with self.subTest(size=size):
+                    plain = _render(size, payload)[1]
+                    five_hour = re.search(r"5H[^│\n]*", plain).group()
+                    self.assertIn("N/A", five_hour)
+                    self.assertNotIn("(", five_hour)
+                    self.assertNotIn("⚠️", five_hour)
+                    if size != "micro":
+                        self.assertIn("────", five_hour)
+
+    def test_refresh_quota_prefers_agy_usage_json_subcommand(self):
+        usage_json = json.dumps({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.884},
+                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.612},
+                        ],
+                    }]
+                },
+            },
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            agy = root / "agy"
+            agy.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                "assert 'usage' in sys.argv and '--json' in sys.argv\n"
+                "assert '-p' not in sys.argv\n"
+                f"print({usage_json!r})\n"
+            )
+            agy.chmod(0o700)
+            env = {
+                **os.environ,
+                "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                "XDG_CACHE_HOME": str(root / "cache"),
+            }
+            with patch.dict(os.environ, env, clear=True):
+                rc = statusline_engine.refresh_quota()
+                self.assertEqual(0, rc)
+                cached = json.loads(statusline_engine._quota_cache_path().read_text())
+            self.assertAlmostEqual(0.884, cached["quota"]["gemini-weekly"]["remaining_fraction"])
+            self.assertAlmostEqual(0.612, cached["quota"]["gemini-5h"]["remaining_fraction"])
+
+
 if __name__ == "__main__":
     unittest.main()

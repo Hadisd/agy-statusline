@@ -187,7 +187,12 @@ def format_reset_day(reset_iso_or_seconds: Any) -> str:
     except (ValueError, OverflowError, OSError):
         return ""
 
+def _quota_active(bucket: Dict[str, Any]) -> bool:
+    return bool(bucket) and not bucket.get("disabled")
+
 def _quota_pct(bucket: Dict[str, Any]) -> float:
+    if not _quota_active(bucket):
+        return 0.0
     if "used_percentage" in bucket:
         return bucket["used_percentage"]
     if "remaining_fraction" in bucket:
@@ -197,12 +202,12 @@ def _quota_pct(bucket: Dict[str, Any]) -> float:
     return 0.0
 
 def _quota_text(bucket: Dict[str, Any]) -> str:
-    if not bucket:
+    if not _quota_active(bucket):
         return "N/A"
     return f"{_quota_pct(bucket):.0f}%" + (" ⌛" if bucket.get("_stale") else "")
 
 def _quota_bar(bucket: Dict[str, Any], width: int, kind: str) -> str:
-    return generate_bar(_quota_pct(bucket), width, kind) if bucket else f"{C_SUBTEXT}{'─' * width}{RESET}"
+    return generate_bar(_quota_pct(bucket), width, kind) if _quota_active(bucket) else f"{C_SUBTEXT}{'─' * width}{RESET}"
 
 def _banked_resets(data: Dict[str, Any], *, size: str) -> str:
     """agy's banked quota resets: redeeming one refills a quota group to 100%.
@@ -295,6 +300,35 @@ def _read_quota_cache() -> Dict[str, Any]:
     except (OSError, ValueError):
         return {}
 
+def _usage_family(group: str) -> str:
+    group = group.lower()
+    if "argon" in group:
+        return "gemini-argon-wtu"
+    if "gemini" in group:
+        return "gemini"
+    if "claude" in group or "gpt" in group:
+        return "3p"
+    return ""
+
+def _usage_window(label: str) -> str:
+    label = label.lower()
+    if "week" in label or "7d" in label:
+        return "weekly"
+    if "five hour" in label or "5h" in label:
+        return "5h"
+    return ""
+
+def _attach_reset_time(bucket: Dict[str, Any], reset_str: Any) -> None:
+    if not isinstance(reset_str, str) or not reset_str.strip():
+        return
+    clean = reset_str.strip()
+    try:
+        reset = datetime.fromisoformat(clean.replace("Z", "+00:00"))
+        bucket["reset_time"] = clean
+        bucket["reset_in_seconds"] = max(0, int(reset.timestamp() - time.time()))
+    except (ValueError, OverflowError, OSError):
+        pass
+
 def parse_usage_quota(output: str) -> Dict[str, Any]:
     """Normalize the TSV returned by `agy -p /usage`, without model calls."""
     quota = {}
@@ -303,29 +337,68 @@ def parse_usage_quota(output: str) -> Dict[str, Any]:
         if len(fields) < 3:
             continue
         group, label, percentage = fields[:3]
-        group, label = group.lower(), label.lower()
-        family = "gemini-argon-wtu" if "argon" in group else (
-            "gemini" if "gemini" in group else "3p" if "claude" in group or "gpt" in group else ""
-        )
-        window = "weekly" if "week" in label else "5h" if "five hour" in label or "5h" in label else ""
-        if not family or not window or not percentage.endswith("%"):
+        family, window = _usage_family(group), _usage_window(label)
+        if not family or not window:
+            continue
+        pct_str = percentage.strip()
+        if pct_str.lower() == "disabled":
+            quota[f"{family}-{window}"] = {"disabled": True}
+            continue
+        if not pct_str.endswith("%"):
             continue
         try:
-            remaining = float(percentage[:-1]) / 100
+            remaining = float(pct_str[:-1]) / 100
         except ValueError:
             continue
         if not 0 <= remaining <= 1:
             continue
-        bucket = {"remaining_fraction": remaining}
-        if len(fields) > 3 and fields[3].strip():
-            try:
-                reset = datetime.fromisoformat(fields[3].strip().replace("Z", "+00:00"))
-                bucket["reset_time"] = fields[3].strip()
-                bucket["reset_in_seconds"] = max(0, int(reset.timestamp() - time.time()))
-            except ValueError:
-                pass
+        bucket: Dict[str, Any] = {"remaining_fraction": remaining}
+        if len(fields) > 3:
+            _attach_reset_time(bucket, fields[3])
         quota[f"{family}-{window}"] = bucket
     return quota
+
+def parse_usage_json(output: str) -> Dict[str, Any]:
+    """Normalize the JSON returned by `agy usage --json` (agy 1.5.22+)."""
+    try:
+        payload = json.loads(output)
+    except ValueError:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    groups = _safe_dict(_safe_dict(payload.get("command")).get("data")).get("groups")
+    quota: Dict[str, Any] = {}
+    if isinstance(groups, list):
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            group_name = str(group.get("name") or "")
+            buckets = group.get("buckets")
+            if not isinstance(buckets, list):
+                continue
+            for raw in buckets:
+                if not isinstance(raw, dict):
+                    continue
+                key = str(raw.get("id") or "").strip()
+                if not key:
+                    family = _usage_family(group_name)
+                    window = _usage_window(str(raw.get("window") or raw.get("name") or ""))
+                    key = f"{family}-{window}" if family and window else ""
+                if not key:
+                    continue
+                if raw.get("disabled") is True:
+                    quota[key] = {"disabled": True}
+                    continue
+                remaining = raw.get("remaining_fraction")
+                if isinstance(remaining, bool) or not isinstance(remaining, (int, float)) or not 0 <= remaining <= 1:
+                    continue
+                bucket: Dict[str, Any] = {"remaining_fraction": float(remaining)}
+                _attach_reset_time(bucket, raw.get("reset_time"))
+                quota[key] = bucket
+    if quota:
+        return quota
+    response_text = payload.get("response")
+    return parse_usage_quota(response_text) if isinstance(response_text, str) else {}
 
 def refresh_quota() -> int:
     """Refresh outside the render process, using the CLI's own account/backend."""
@@ -334,13 +407,23 @@ def refresh_quota() -> int:
     result = 1
     try:
         with tempfile.TemporaryDirectory(prefix="agy-statusline-") as directory:
-            response = subprocess.run(
-                ["agy", "--log-file", str(Path(directory) / "usage.log"),
-                 "-p", "/usage", "--print-timeout", "15s"],
-                capture_output=True, text=True, check=True, timeout=20,
-                env={**os.environ, "AGY_STATUSLINE_LIVE_QUOTA": "0"},
-            )
-        quota = parse_usage_quota(response.stdout)
+            log_file = str(Path(directory) / "usage.log")
+            env = {**os.environ, "AGY_STATUSLINE_LIVE_QUOTA": "0"}
+            quota: Dict[str, Any] = {}
+            try:
+                response = subprocess.run(
+                    ["agy", "--log-file", log_file, "usage", "--json"],
+                    capture_output=True, text=True, check=True, timeout=15, env=env,
+                )
+                quota = parse_usage_json(response.stdout)
+            except subprocess.SubprocessError:
+                pass
+            if not quota:
+                response = subprocess.run(
+                    ["agy", "--log-file", log_file, "-p", "/usage", "--print-timeout", "15s"],
+                    capture_output=True, text=True, check=True, timeout=20, env=env,
+                )
+                quota = parse_usage_quota(response.stdout)
         if not quota:
             raise ValueError("no quota rows in /usage output")
         state = {"quota": quota, "ts": time.time()}
@@ -562,6 +645,18 @@ def format_git_sync(counts: Dict[str, int]) -> str:
 # user's own git commands ("Unable to create index.lock: File exists").
 GIT_ENV = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
 
+def _parse_git_branch(header: str) -> str:
+    if not header.startswith("## "):
+        return "HEAD"
+    summary = header[3:].strip()
+    if summary.startswith("HEAD ("):
+        return "HEAD"
+    for prefix in ("No commits yet on ", "Initial commit on "):
+        if summary.startswith(prefix):
+            summary = summary[len(prefix):]
+            break
+    return summary.split("...", 1)[0].strip() or "HEAD"
+
 def get_git_status(cwd: str, vcs_payload: Optional[Dict[str, Any]] = None) -> Tuple[str, str, Dict[str, int], str]:
     """Returns (branch, git_disp, counts, mod_disp).
 
@@ -571,26 +666,16 @@ def get_git_status(cwd: str, vcs_payload: Optional[Dict[str, Any]] = None) -> Tu
     """
     branch = (vcs_payload.get("branch") if vcs_payload else None)
     try:
-        # Timeouts matter here: this runs on every prompt render, so a slow
-        # git (network mount, huge repo, hooks) must never hang the CLI.
-        is_git = subprocess.run(
-            ["git", "-C", cwd, "rev-parse", "--is-inside-work-tree"],
-            capture_output=True, text=True, check=False, timeout=2, env=GIT_ENV
-        ).stdout.strip()
-
-        if is_git != "true":
-            return "", "", {"staged": 0, "unstaged": 0, "untracked": 0, "conflicted": 0}, ""
-
-        if not branch:
-            branch = subprocess.run(
-                ["git", "-C", cwd, "symbolic-ref", "--short", "HEAD"],
-                capture_output=True, text=True, check=False, timeout=2, env=GIT_ENV
-            ).stdout.strip() or "HEAD"
-
-        status_raw = subprocess.run(
+        # Single git call with timeout: this runs on every prompt render, so
+        # avoiding extra git invocations keeps redraws fast and non-blocking.
+        status_proc = subprocess.run(
             ["git", "-C", cwd, "status", "--porcelain", "--branch", "--ahead-behind"],
             capture_output=True, text=True, check=False, timeout=2, env=GIT_ENV
-        ).stdout
+        )
+        if status_proc.returncode != 0:
+            return "", "", {"staged": 0, "unstaged": 0, "untracked": 0, "conflicted": 0}, ""
+
+        status_raw = status_proc.stdout
 
         # NOTE: don't .strip() status_raw as a whole — porcelain status codes
         # are fixed two-char columns where a leading space is meaningful
@@ -598,6 +683,8 @@ def get_git_status(cwd: str, vcs_payload: Optional[Dict[str, Any]] = None) -> Tu
         # space off the first line and misclassifies it as staged.
         status_lines = [l for l in status_raw.splitlines() if l.strip()]
         header = status_lines.pop(0) if status_lines and status_lines[0].startswith("## ") else ""
+        if not branch:
+            branch = _parse_git_branch(header)
         ahead = re.search(r"\bahead (\d+)", header)
         behind = re.search(r"\bbehind (\d+)", header)
 
@@ -716,12 +803,12 @@ def render_small(data: Dict[str, Any]):
     w_data, f_data = find_quota_buckets(data)
 
     f_pct = _quota_pct(f_data) if f_data else 0.0
-    f_reset = format_time_remaining(f_data.get("reset_in_seconds")) if f_data.get("reset_in_seconds") else ""
+    f_reset = format_time_remaining(f_data.get("reset_in_seconds")) if _quota_active(f_data) and f_data.get("reset_in_seconds") else ""
     fr, fg, fb = get_5h_color(f_pct)
     f_disp = f"{C_LAVENDER}5H{RESET} {_quota_bar(f_data, 10, '5h')} {BOLD}\033[38;2;{fr};{fg};{fb}m{_quota_text(f_data)}{RESET}{_warn_icon(f_pct)}" + (f" ({f_reset})" if f_reset else "")
 
     w_pct = _quota_pct(w_data) if w_data else 0.0
-    w_reset = format_reset_day(w_data.get("reset_time") or w_data.get("reset_in_seconds"))
+    w_reset = format_reset_day(w_data.get("reset_time") or w_data.get("reset_in_seconds")) if _quota_active(w_data) else ""
     wr, wg, wb = get_7d_color(w_pct)
     w_disp = f"{C_YELLOW}7D{RESET} {_quota_bar(w_data, 10, '7d')} {BOLD}\033[38;2;{wr};{wg};{wb}m{_quota_text(w_data)}{RESET}{_warn_icon(w_pct)}" + (f" ({w_reset})" if w_reset else "")
 
@@ -764,12 +851,12 @@ def render_medium(data: Dict[str, Any]):
     w_data, f_data = find_quota_buckets(data)
 
     f_pct = _quota_pct(f_data) if f_data else 0.0
-    f_reset = format_time_remaining(f_data.get("reset_in_seconds")) if f_data.get("reset_in_seconds") else ""
+    f_reset = format_time_remaining(f_data.get("reset_in_seconds")) if _quota_active(f_data) and f_data.get("reset_in_seconds") else ""
     fr, fg, fb = get_5h_color(f_pct)
     f_disp = f"{C_LAVENDER}5H{RESET} {_quota_bar(f_data, 10, '5h')} {BOLD}\033[38;2;{fr};{fg};{fb}m{_quota_text(f_data)}{RESET}{_warn_icon(f_pct)}" + (f" ({f_reset})" if f_reset else "")
 
     w_pct = _quota_pct(w_data) if w_data else 0.0
-    w_reset = format_reset_day(w_data.get("reset_time") or w_data.get("reset_in_seconds"))
+    w_reset = format_reset_day(w_data.get("reset_time") or w_data.get("reset_in_seconds")) if _quota_active(w_data) else ""
     wr, wg, wb = get_7d_color(w_pct)
     w_disp = f"{C_YELLOW}7D{RESET} {_quota_bar(w_data, 10, '7d')} {BOLD}\033[38;2;{wr};{wg};{wb}m{_quota_text(w_data)}{RESET}{_warn_icon(w_pct)}" + (f" ({w_reset})" if w_reset else "")
 
@@ -844,12 +931,12 @@ def render_large(data: Dict[str, Any]):
     w_data, f_data = find_quota_buckets(data)
 
     f_pct = _quota_pct(f_data) if f_data else 0.0
-    f_reset = format_time_remaining(f_data.get("reset_in_seconds")) if f_data.get("reset_in_seconds") else ""
+    f_reset = format_time_remaining(f_data.get("reset_in_seconds")) if _quota_active(f_data) and f_data.get("reset_in_seconds") else ""
     fr, fg, fb = get_5h_color(f_pct)
     f_disp = f"⏱️ 5H Quota: {BOLD}\033[38;2;{fr};{fg};{fb}m{_quota_text(f_data)}{RESET}{_warn_icon(f_pct)} [{_quota_bar(f_data, 12, '5h')}]" + (f" ({f_reset})" if f_reset else "")
 
     w_pct = _quota_pct(w_data) if w_data else 0.0
-    w_reset = format_reset_day(w_data.get("reset_time") or w_data.get("reset_in_seconds"))
+    w_reset = format_reset_day(w_data.get("reset_time") or w_data.get("reset_in_seconds")) if _quota_active(w_data) else ""
     wr, wg, wb = get_7d_color(w_pct)
     w_disp = f"📅 7D Quota: {BOLD}\033[38;2;{wr};{wg};{wb}m{_quota_text(w_data)}{RESET}{_warn_icon(w_pct)} [{_quota_bar(w_data, 12, '7d')}]" + (f" ({w_reset})" if w_reset else "")
 
