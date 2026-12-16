@@ -13,6 +13,16 @@ from pathlib import Path
 INSTALLER = Path(__file__).resolve().parents[1] / "install.sh"
 
 
+def _open_terminal():
+    """A pty with echo off: macOS blocks a session leader's exit until its
+    terminal output is read, and nobody reads the echoed answers here."""
+    master, slave = pty.openpty()
+    attributes = termios.tcgetattr(slave)
+    attributes[3] &= ~termios.ECHO
+    termios.tcsetattr(slave, termios.TCSANOW, attributes)
+    return master, slave
+
+
 @unittest.skipUnless(shutil.which("jq"), "installer checks require jq")
 class InstallEffortStyleTest(unittest.TestCase):
     def test_saved_styles_render_in_every_size_and_allow_environment_override(self):
@@ -140,7 +150,7 @@ class InstallEffortStyleTest(unittest.TestCase):
                 "AGY_STATUSLINE_LIVE_QUOTA": "0",
             }
             env.pop("AGY_STATUSLINE_EFFORT_STYLE", None)
-            master, slave = pty.openpty()
+            master, slave = _open_terminal()
 
             def attach_terminal():
                 os.setsid()
@@ -178,7 +188,7 @@ class InstallEffortStyleTest(unittest.TestCase):
                 **os.environ, "AGY_CONFIG_DIR": str(target), "LC_ALL": "C",
                 "AGY_STATUSLINE_RAW": "http://127.0.0.1:9",
             }
-            master, slave = pty.openpty()
+            master, slave = _open_terminal()
 
             def attach_terminal():
                 os.setsid()

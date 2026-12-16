@@ -13,14 +13,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python: ["3.9", "3.14"]
+        include:
+          # The oldest Python each runner image offers, and the newest.
+          - {os: ubuntu-latest, python: "3.10"}
+          - {os: ubuntu-latest, python: "3.14"}
+          - {os: macos-latest, python: "3.9"}
+          - {os: macos-latest, python: "3.14"}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: bash -n install.sh
+      - run: bash --version && bash -n install.sh
       - run: python3 scripts/statusline_engine.py --selftest
       - run: python3 -m unittest discover -s tests -v
