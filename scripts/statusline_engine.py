@@ -192,6 +192,15 @@ def _num(value: Any, default: Any = 0) -> Any:
         return default
     return value
 
+def _pct_text(pct: float, digits: int = 0) -> str:
+    """Rounded down, so 100% means used up and 90% always comes with its ⚠️.
+
+    The inner round() undoes float error first: 10% used can arrive as
+    9.999999999999998.
+    """
+    scale = 10 ** digits
+    return f"{math.floor(round(max(0.0, pct) * scale, 6)) / scale:.{digits}f}%"
+
 def _quota_used(bucket: Dict[str, Any]) -> Optional[float]:
     """Used percentage, or None when agy doesn't say.
 
@@ -207,14 +216,14 @@ def _quota_used(bucket: Dict[str, Any]) -> Optional[float]:
     ):
         value = _num(bucket.get(key), None)
         if value is not None:
-            return to_used(value)
+            return round(to_used(value), 6)
     return None
 
 def _quota_text(bucket: Dict[str, Any]) -> str:
     used = _quota_used(bucket)
     if used is None:
         return "N/A"
-    return f"{used:.0f}%" + (" ⌛" if bucket.get("_stale") else "")
+    return _pct_text(used) + (" ⌛" if bucket.get("_stale") else "")
 
 def _banked_resets(data: Dict[str, Any], *, size: str) -> str:
     """agy's banked quota resets: redeeming one refills a quota group to 100%.
@@ -807,14 +816,14 @@ def _clock(tight: int) -> str:
     return "" if tight else f"{C_SUBTEXT}🕒 {time.strftime('%H:%M:%S')}{RESET}"
 
 def _context_pct(data: Dict[str, Any]) -> float:
-    return _num(_safe_dict(data.get("context_window")).get("used_percentage"))
+    return round(_num(_safe_dict(data.get("context_window")).get("used_percentage")), 6)
 
 def _pct_disp(text: str, pct: float, color: Any) -> str:
     return f"{BOLD}{_ansi(color(pct))}{text}{RESET}{_warn_icon(pct)}"
 
 def _context_disp(data: Dict[str, Any], *, size: str, tight: int = 0) -> str:
     pct = _context_pct(data)
-    value = _pct_disp(f"{pct:.0f}%", pct, get_context_color)
+    value = _pct_disp(_pct_text(pct), pct, get_context_color)
     if size == "micro":
         return f"{C_PINK}Ctx{RESET} {value}"
     label = "Context" if size == "medium" else "Ctx"
@@ -956,7 +965,7 @@ def render_large(data: Dict[str, Any], tight: int = 0) -> str:
     # Not "used / size": since 1.5.30 agy's percentage is relative to the
     # auto-compaction limit, so it doesn't equal tokens over window size.
     line3 = (
-        f"🧠 Context Window: {_pct_disp(f'{ctx_pct:.1f}%', ctx_pct, get_context_color)} "
+        f"🧠 Context Window: {_pct_disp(_pct_text(ctx_pct, 1), ctx_pct, get_context_color)} "
         f"[{generate_bar(ctx_pct, 20, 'ctx')}] ({used_k} tokens, {size_m} window)"
     )
     # The quota line is already the widest one; this one has room.

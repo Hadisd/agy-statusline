@@ -69,7 +69,8 @@ history from your last fetch; zero counts and branches without an upstream
 show no arrows.
 
 Quota bars show **used** quota. For example, `/usage` reporting 69% remaining
-corresponds to 31% used in the statusline. When `/usage` reports a separate
+corresponds to 31% used in the statusline. Percentages round down, so `100%`
+means the limit is fully used. When `/usage` reports a separate
 Argon weekly bucket on Pro plans it is selected automatically; otherwise Argon
 and Orchestrator models share the Gemini buckets, and any missing 5H limit
 displays `N/A`.

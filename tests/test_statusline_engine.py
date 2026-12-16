@@ -43,7 +43,7 @@ class ArgonQuotaDisplayTest(unittest.TestCase):
         with redirect_stdout(output):
             print(statusline_engine.render_micro(payload))
 
-        self.assertIn("17%", output.getvalue())
+        self.assertIn("16%", output.getvalue())
 
     def test_argon_does_not_show_gemini_five_hour_limit(self):
         payload = {
@@ -64,7 +64,7 @@ class ArgonQuotaDisplayTest(unittest.TestCase):
                 plain = re.sub(r"\x1b\[[0-9;]*[mK]", "", output.getvalue())
                 five_hour = re.search(r"5H[^│\n]*", plain).group()
                 self.assertIn("N/A", five_hour)
-                self.assertIn("17%", plain)
+                self.assertIn("16%", plain)
 
     def test_argon_and_orchestrator_use_shared_gemini_buckets_when_merged(self):
         quota = {
@@ -725,6 +725,36 @@ class UnknownQuotaTest(unittest.TestCase):
                     self.assertIn("N/A", five_hour)
                     self.assertNotIn("0%", five_hour)
                     self.assertNotIn("(", five_hour)
+
+
+class PercentageRoundingTest(unittest.TestCase):
+    def test_percentages_round_down_without_float_error(self):
+        for used in range(101):
+            for bucket in (
+                {"remaining_fraction": (100 - used) / 100}, {"remaining_fraction": 1 - used / 100},
+                {"used_percentage": used}, {"remaining_percentage": 100 - used},
+            ):
+                with self.subTest(bucket=bucket):
+                    self.assertEqual(f"{used}%", statusline_engine._quota_text(bucket))
+        for tenths in range(1001):
+            with self.subTest(tenths=tenths):
+                self.assertEqual(f"{tenths / 10:.1f}%", statusline_engine._pct_text(tenths / 10, 1))
+        self.assertEqual("0%", statusline_engine._quota_text({"remaining_fraction": 1.0001}))
+
+    def test_full_and_warning_only_show_once_reached(self):
+        for used, whole, tenth, warned in (
+            (89.96, "89%", "89.9%", False), (90, "90%", "90.0%", True), (99.96, "99%", "99.9%", True), (100, "100%", "100.0%", True),
+        ):
+            payload = {
+                "model": "Gemini Flash", "context_window": {"used_percentage": used},
+                "quota": {key: {"remaining_fraction": 1 - used / 100} for key in ("gemini-5h", "gemini-weekly")},
+            }
+            for size in statusline_engine.RENDERERS:
+                with self.subTest(used=used, size=size):
+                    plain = _render(size, payload)[1]
+                    shown = re.findall(r"[\d.]+%", plain)
+                    self.assertEqual(sorted([tenth if size == "large" else whole, whole, whole]), sorted(shown))
+                    self.assertEqual(3 if warned else 0, plain.count("⚠️"))
 
 
 class CacheAgeTest(unittest.TestCase):
