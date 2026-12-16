@@ -1,10 +1,8 @@
-import io
 import os
 import re
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,15 +23,12 @@ class GitSyncTest(unittest.TestCase):
                 ).stdout
 
             def check_sync(ahead, behind):
-                _, _, counts, _ = statusline_engine.get_git_status(str(local))
+                _, counts, _ = statusline_engine.get_git_status(str(local))
                 self.assertEqual(ahead, counts.get("ahead", 0))
                 self.assertEqual(behind, counts.get("behind", 0))
                 for size in ("small", "medium", "large"):
                     with self.subTest(size=size, ahead=ahead, behind=behind):
-                        output = io.StringIO()
-                        with redirect_stdout(output):
-                            statusline_engine.RENDERERS[size]({"cwd": str(local)})
-                        plain = re.sub(r"\x1b\[[0-9;]*[mK]", "", output.getvalue())
+                        plain = re.sub(r"\x1b\[[0-9;]*[mK]", "", statusline_engine.RENDERERS[size]({"cwd": str(local)}))
                         for arrow, count in (("↑", ahead), ("↓", behind)):
                             if count:
                                 self.assertIn(f"{arrow}{count}", plain)
@@ -79,10 +74,6 @@ class GitSyncTest(unittest.TestCase):
             check_sync(0, 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class GitOptionalLocksTest(unittest.TestCase):
     def test_status_does_not_rewrite_index(self):
         """Rendering must not take .git/index.lock to refresh the index."""
@@ -113,8 +104,8 @@ class GitOptionalLocksTest(unittest.TestCase):
             root = Path(directory)
             non_repo = root / "plain"
             non_repo.mkdir()
-            branch, git_disp, _, mod_disp = statusline_engine.get_git_status(str(non_repo))
-            self.assertEqual(("", "", ""), (branch, git_disp, mod_disp))
+            branch, _, mod_disp = statusline_engine.get_git_status(str(non_repo))
+            self.assertEqual(("", ""), (branch, mod_disp))
 
             repo = root / "repo"
             subprocess.run(
@@ -123,7 +114,7 @@ class GitOptionalLocksTest(unittest.TestCase):
             )
             real_run = statusline_engine.subprocess.run
             with patch.object(statusline_engine.subprocess, "run", wraps=real_run) as spy:
-                branch, _, _, _ = statusline_engine.get_git_status(str(repo))
+                branch, _, _ = statusline_engine.get_git_status(str(repo))
             self.assertEqual("main", branch)
             self.assertEqual(1, spy.call_count)
 
@@ -142,6 +133,40 @@ class GitOptionalLocksTest(unittest.TestCase):
                 capture_output=True, check=True, timeout=5,
             )
             with patch.object(statusline_engine.subprocess, "run", wraps=real_run) as spy:
-                branch, _, _, _ = statusline_engine.get_git_status(str(repo))
+                branch, _, _ = statusline_engine.get_git_status(str(repo))
             self.assertEqual("HEAD", branch)
             self.assertEqual(1, spy.call_count)
+
+    def test_intent_to_add_and_type_changes_are_not_clean(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+
+            def git(*args):
+                subprocess.run(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                     "-c", "commit.gpgsign=false", "-C", str(repo), *args],
+                    capture_output=True, check=True, timeout=5,
+                )
+
+            def check(staged, unstaged):
+                _, counts, _ = statusline_engine.get_git_status(str(repo))
+                self.assertEqual((staged, unstaged), (counts["staged"], counts["unstaged"]))
+                self.assertNotIn("Clean", statusline_engine.render_large({"cwd": str(repo)}))
+
+            git("init", "-b", "main")
+            (repo / "f.txt").write_text("x\n")
+            git("add", "f.txt")
+            git("commit", "-m", "init")
+            (repo / "new.txt").write_text("y\n")
+            git("add", "-N", "new.txt")
+            check(0, 1)
+            git("reset", "--hard")
+            (repo / "f.txt").unlink()
+            (repo / "f.txt").symlink_to("elsewhere")
+            check(0, 1)
+            git("add", "f.txt")
+            check(1, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

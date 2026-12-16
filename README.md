@@ -28,7 +28,7 @@ bash install.sh                       # choose size, theme, and effort style
 bash install.sh medium dracula bars   # or specify all three directly
 ```
 
-Restart `agy` afterward. Re-running swaps the previous install (settings backed up automatically).
+Restart `agy` afterward. Re-running swaps the previous install. Settings are backed up whenever they change; the installer keeps the oldest backup and the newest five.
 
 **Themes:** `mocha` (default), `tokyo-night`, `nord`, `dracula`, `gruvbox`. They recolor everything, including the quota gradient bars.
 
@@ -38,16 +38,16 @@ Restart `agy` afterward. Re-running swaps the previous install (settings backed 
 
 | Size | Lines | Shows |
 |---|---|---|
-| `micro` | 1 | Model + Ctx/5H/7D % only |
+| `micro` | 1 | Model + Ctx/5H/7D % only (plus ✋ when approval is needed) |
 | `small` | 2 | Compact layout, key info |
 | `medium` | 3 | Balanced layout with brand, state, path & quota |
 | `large` | 4 | Full detail: token numbers & quota bars |
 
-**Auto-shrinks** large→medium→small→micro if the terminal's too narrow (heuristic, using the `terminal_width` agy reports, or `/dev/tty` on versions that don't send it). Disable with `--no-autoshrink` / `AGY_STATUSLINE_NO_AUTOSHRINK=1`.
+**Auto-shrinks** when the rendered lines are wider than the terminal. It first drops optional detail (the clock, then long paths and bar width, then reset times), then steps down large→medium→small→micro. The width is the `terminal_width` agy reports, or `/dev/tty` on versions that don't send it. Disable with `--no-autoshrink` / `AGY_STATUSLINE_NO_AUTOSHRINK=1`.
 
 ## What it shows
 
-🤖 model (`🎼` for Orchestrator, compact in `micro`/`small`/`medium`, e.g., `🎼 Orchestrator · Neon`) · 🎯 permission mode (plan/accept-edits; agy's default Auto mode is named only in `large`) · 📂 path · 🌿 git branch + dirty status · 📄/⚙️ artifact & task counts · 🧠 context window · 5H/7D quota bars (scoped to the active model's group) · ⚠️ once any of those crosses 90% · 🎫 banked quota resets you hold (not in `micro`; green once one can be used now).
+✋ a tool call waiting for your approval, including one from a subagent · 🤖 model (`🎼` for Orchestrator, compact in `micro`/`small`/`medium`, e.g., `🎼 Orchestrator · Neon`) · 🎯 permission mode (plan/accept-edits; agy's default Auto mode is named only in `large`) · 📂 path · 🌿 git branch + dirty status · 📄/⚙️ artifact & task counts · 🧠 context window · 5H/7D quota bars (scoped to the active model's group) · ⚠️ once any of those crosses 90% · 🎫 banked quota resets you hold (not in `micro`; green once one can be used now).
 
 Choose an effort style during installation:
 
@@ -74,11 +74,13 @@ Argon weekly bucket on Pro plans it is selected automatically; otherwise Argon
 and Orchestrator models share the Gemini buckets, and any missing 5H limit
 displays `N/A`.
 
-The statusline runs `agy -p /usage` in the background every 60 seconds because
-the interactive session can keep sending stale quota values. This uses the CLI's
+The statusline runs `agy usage --json` (or `agy -p /usage` on versions before
+1.5.22) in the background every 60 seconds because the interactive session can
+keep sending stale quota values. This uses the CLI's
 existing login and built-in quota command. The prompt draws immediately while
-the refresh runs. Cached values older than two minutes show `⌛`; an unavailable
-quota displays `N/A`, rather than a false zero. `agy` must be on `PATH`.
+the refresh runs. Cached values older than two minutes show `⌛`, and after five minutes the
+session's own values take over. An unavailable quota displays `N/A`, rather than
+a false zero. `agy` must be on `PATH`.
 
 Set `AGY_STATUSLINE_LIVE_QUOTA=0` to use only the session's input. To refresh the
 cache immediately, run `python3 scripts/statusline_engine.py --refresh-quota`.
@@ -87,15 +89,15 @@ No Nerd Font needed: every glyph is a standard emoji/Unicode block.
 
 ## Requirements
 
-`python3` (usually preinstalled) and `jq` (auto-installed by the installer if missing).
+`python3` 3.9+ (usually preinstalled) and `jq` (auto-installed by the installer if missing).
 
 ## Development
 
 `python3 scripts/statusline_engine.py --selftest` renders every size × theme combo against a few sample payloads and reports failures.
 
 `python3 -m unittest discover -s tests -v` checks Git sync indicators, installer
-choices, quota selection, and background refresh using temporary local repos,
-config directories, and a stand-in for the external `agy` command.
+choices and settings handling, layout fitting, quota selection, and background refresh using temporary local repos,
+config directories, and a stand-in for the external `agy` command. CI runs both on Linux and macOS.
 
 ## Uninstall
 

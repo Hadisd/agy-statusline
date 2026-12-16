@@ -26,7 +26,7 @@ class ArgonQuotaDisplayTest(unittest.TestCase):
         }
         output = io.StringIO()
         with redirect_stdout(output):
-            statusline_engine.render_micro(payload)
+            print(statusline_engine.render_micro(payload))
         plain = re.sub(r"\x1b\[[0-9;]*[mK]", "", output.getvalue())
         self.assertIn("7D 3%", plain)
 
@@ -41,7 +41,7 @@ class ArgonQuotaDisplayTest(unittest.TestCase):
         output = io.StringIO()
 
         with redirect_stdout(output):
-            statusline_engine.render_micro(payload)
+            print(statusline_engine.render_micro(payload))
 
         self.assertIn("17%", output.getvalue())
 
@@ -60,7 +60,7 @@ class ArgonQuotaDisplayTest(unittest.TestCase):
             with self.subTest(size=size):
                 output = io.StringIO()
                 with redirect_stdout(output):
-                    render(payload)
+                    print(render(payload))
                 plain = re.sub(r"\x1b\[[0-9;]*[mK]", "", output.getvalue())
                 five_hour = re.search(r"5H[^│\n]*", plain).group()
                 self.assertIn("N/A", five_hour)
@@ -87,7 +87,7 @@ class ArgonQuotaDisplayTest(unittest.TestCase):
                 payload = {"model": {"display_name": model}, "plan_tier": "Google AI Pro", "quota": quota}
                 output = io.StringIO()
                 with redirect_stdout(output):
-                    statusline_engine.render_micro(payload)
+                    print(statusline_engine.render_micro(payload))
                 plain = re.sub(r"\x1b\[[0-9;]*[mK]", "", output.getvalue())
                 self.assertIn("5H 8%", plain)
                 self.assertIn("7D 2%", plain)
@@ -311,7 +311,7 @@ class ModelEffortFormattingTest(unittest.TestCase):
             }
             output = io.StringIO()
             with redirect_stdout(output):
-                statusline_engine.render_micro(payload)
+                print(statusline_engine.render_micro(payload))
             plain = re.sub(r"\x1b\[[0-9;]*[mK]", "", output.getvalue())
             self.assertIn("Gemini 4 Hydrogen ●●●+", plain)
             self.assertIn("5H 20%", plain)
@@ -332,7 +332,7 @@ class AgentStateRenderingTest(unittest.TestCase):
             with self.subTest(size="small", state=state):
                 output = io.StringIO()
                 with redirect_stdout(output):
-                    statusline_engine.render_small({"model": "Gemini 4 Hydrogen (High)", "agent_state": state})
+                    print(statusline_engine.render_small({"model": "Gemini 4 Hydrogen (High)", "agent_state": state}))
                 raw = output.getvalue()
                 plain = re.sub(r"\x1b\[[0-9;]*[mK]", "", raw)
                 self.assertIn(f"{expected_color}{expected_glyph}{statusline_engine.RESET}", raw)
@@ -358,7 +358,7 @@ class AgentStateRenderingTest(unittest.TestCase):
             with self.subTest(size="large", state=state):
                 output = io.StringIO()
                 with redirect_stdout(output):
-                    statusline_engine.render_large({"model": "Gemini 4 Hydrogen (High)", "agent_state": state})
+                    print(statusline_engine.render_large({"model": "Gemini 4 Hydrogen (High)", "agent_state": state}))
                 plain = re.sub(r"\x1b\[[0-9;]*[mK]", "", output.getvalue())
                 self.assertIn(expected_text, plain)
                 self.assertNotIn("⚡", plain)
@@ -375,7 +375,7 @@ class AgentStateRenderingTest(unittest.TestCase):
             with self.subTest(renderer=renderer.__name__):
                 output = io.StringIO()
                 with redirect_stdout(output):
-                    renderer(payload)
+                    print(renderer(payload))
                 raw = output.getvalue()
                 self.assertIn(expected_pipe, raw)
                 self.assertEqual(raw.count("│"), raw.count(expected_pipe))
@@ -403,7 +403,7 @@ class OrchestratorDisplayTest(unittest.TestCase):
                 with self.subTest(model=model_name, size=size):
                     output = io.StringIO()
                     with redirect_stdout(output):
-                        statusline_engine.RENDERERS[size](payload)
+                        print(statusline_engine.RENDERERS[size](payload))
                     plain = re.sub(r"\x1b\[[0-9;]*[mK]", "", output.getvalue())
                     self.assertIn(expected, plain)
                     self.assertNotIn("🤖", plain)
@@ -412,17 +412,14 @@ class OrchestratorDisplayTest(unittest.TestCase):
             with self.subTest(model="Gemini 4 Neon (High)", size=size):
                 output = io.StringIO()
                 with redirect_stdout(output):
-                    statusline_engine.RENDERERS[size]({"model": {"display_name": "Gemini 4 Neon (High)"}})
+                    print(statusline_engine.RENDERERS[size]({"model": {"display_name": "Gemini 4 Neon (High)"}}))
                 plain = re.sub(r"\x1b\[[0-9;]*[mK]", "", output.getvalue())
                 self.assertIn("🤖", plain)
                 self.assertNotIn("🎼", plain)
 
 
 def _render(size, payload):
-    output = io.StringIO()
-    with redirect_stdout(output):
-        statusline_engine.RENDERERS[size](payload)
-    raw = output.getvalue()
+    raw = statusline_engine.RENDERERS[size](payload)
     return raw, re.sub(r"\x1b\[[0-9;]*[mK]", "", raw)
 
 
@@ -485,23 +482,74 @@ class ResetDayTest(unittest.TestCase):
         self.assertIn(f"({time.strftime('%a', time.localtime(future))})", weekly)
 
 
+def _busy_payload(cwd, **extra):
+    soon = time.time() + 12000
+    bucket = {
+        "remaining_fraction": 0.05, "reset_in_seconds": 12000,
+        "reset_time": datetime.fromtimestamp(soon, timezone.utc).isoformat(),
+    }
+    return {
+        "model": "Gemini 3.8 Flash (High)", "agent_state": "working", "cycle_mode": "accept-edits",
+        "artifact_count": 3, "task_count": 2, "cwd": cwd,
+        "context_window": {"used_percentage": 93, "total_input_tokens": 400000},
+        "quota": {"gemini-5h": dict(bucket), "gemini-weekly": dict(bucket)},
+        "banked_resets": {"total_remaining": 2, "claimable_count": 1},
+        **extra,
+    }
+
+
 class AutoShrinkTest(unittest.TestCase):
+    def test_visible_width_counts_terminal_columns(self):
+        for text, width in (
+            ("abc", 3), (f"{statusline_engine.BOLD}abc{statusline_engine.RESET}{statusline_engine.CLR}", 3),
+            ("🧠", 2), ("⚠️", 2), ("⏱️", 2), ("⚙️2", 3), ("한글", 4), ("█░│…", 4), ("e\u0301", 1),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(width, statusline_engine.visible_width(text))
+
+    def test_layouts_never_exceed_the_terminal_while_a_smaller_one_fits(self):
+        # 72 and 56 columns are where medium and small used to overflow.
+        with tempfile.TemporaryDirectory() as directory:
+            busy = _busy_payload(directory)
+            idle = {k: v for k, v in busy.items() if k not in ("cycle_mode", "banked_resets", "artifact_count", "task_count")}
+            for name, payload in (("busy", busy), ("idle", idle)):
+                for size in ("large", "medium", "small"):
+                    for width in range(62, 140):
+                        with self.subTest(payload=name, size=size, width=width):
+                            lines = statusline_engine.fit_layout(size, {**payload, "terminal_width": width}).split("\n")
+                            self.assertLessEqual(max(map(statusline_engine.visible_width, lines)), width)
+
+    def test_optional_detail_goes_before_the_size_steps_down(self):
+        with tempfile.TemporaryDirectory() as directory:
+            payload = _busy_payload(directory)
+            full = statusline_engine.fit_layout("medium", {**payload, "terminal_width": 200})
+            self.assertIn("🕒", full)
+            narrow = statusline_engine.fit_layout("medium", {**payload, "terminal_width": 100})
+            self.assertEqual(3, len(narrow.split("\n")))
+            self.assertNotIn("🕒", narrow)
+            self.assertEqual(1, len(statusline_engine.fit_layout("large", {**payload, "terminal_width": 30}).split("\n")))
+
+    def test_refitting_runs_git_once(self):
+        payload = {**_busy_payload("/"), "terminal_width": 30}
+        with patch.object(statusline_engine, "get_git_status", wraps=statusline_engine.get_git_status) as git:
+            statusline_engine.fit_layout("large", payload)
+        self.assertEqual(1, git.call_count)
+
     def test_terminal_width_from_agy_wins_over_probing(self):
-        with patch.object(statusline_engine, "get_terminal_width", return_value=200) as probe:
-            for size, width, expected in (
-                ("large", 80, "medium"), ("large", 60, "small"),
-                ("medium", 40, "micro"), ("small", 120, "small"),
-            ):
-                with self.subTest(size=size, width=width):
-                    self.assertEqual(expected, statusline_engine.maybe_shrink(size, width))
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            statusline_engine, "get_terminal_width", return_value=200
+        ) as probe:
+            payload = _busy_payload(directory)
+            self.assertEqual(3, len(statusline_engine.fit_layout("large", {**payload, "terminal_width": 90}).split("\n")))
             probe.assert_not_called()
             for missing in (None, 0, -1, "60", True):
                 with self.subTest(width=missing):
-                    self.assertEqual("large", statusline_engine.maybe_shrink("large", missing))
+                    lines = statusline_engine.fit_layout("large", {**payload, "terminal_width": missing}).split("\n")
+                    self.assertEqual(4, len(lines))
             self.assertEqual(5, probe.call_count)
 
     def test_main_shrinks_to_the_width_agy_sends(self):
-        payload = {"model": "Gemini 4 Hydrogen (High)", "terminal_width": 60}
+        payload = {"model": "Gemini 4 Hydrogen (High)", "cwd": "/", "terminal_width": 60}
         output = io.StringIO()
         with patch.dict(os.environ, {"AGY_STATUSLINE_LIVE_QUOTA": "0"}), patch.object(
             statusline_engine, "get_terminal_width", return_value=200
@@ -511,8 +559,9 @@ class AutoShrinkTest(unittest.TestCase):
             os.environ.pop("AGY_STATUSLINE_NO_AUTOSHRINK", None)
             statusline_engine.main()
         plain = re.sub(r"\x1b\[[0-9;]*[mK]", "", output.getvalue())
-        self.assertEqual(2, len(plain.splitlines()))
-        self.assertIn("🧠 Ctx", plain)
+        self.assertEqual(3, len(plain.splitlines()))
+        self.assertIn("🧠 Context", plain)
+        self.assertLessEqual(max(map(statusline_engine.visible_width, plain.splitlines())), 60)
 
 
 class BankedResetsTest(unittest.TestCase):
@@ -663,6 +712,91 @@ class UsageJsonAndDisabledQuotaTest(unittest.TestCase):
                 cached = json.loads(statusline_engine._quota_cache_path().read_text())
             self.assertAlmostEqual(0.884, cached["quota"]["gemini-weekly"]["remaining_fraction"])
             self.assertAlmostEqual(0.612, cached["quota"]["gemini-5h"]["remaining_fraction"])
+
+
+class UnknownQuotaTest(unittest.TestCase):
+    def test_bucket_without_a_known_balance_is_na_not_zero(self):
+        # agy 1.5.28+ omits remaining_fraction when the balance is unknown.
+        for bucket in ({"reset_in_seconds": 900}, {"remaining_fraction": None}, {"remaining_fraction": "?"}, {}):
+            for size in statusline_engine.RENDERERS:
+                with self.subTest(bucket=bucket, size=size):
+                    plain = _render(size, {"model": "Gemini Flash", "quota": {"gemini-5h": bucket}})[1]
+                    five_hour = re.search(r"5H[^│\n]*", plain).group()
+                    self.assertIn("N/A", five_hour)
+                    self.assertNotIn("0%", five_hour)
+                    self.assertNotIn("(", five_hour)
+
+
+class CacheAgeTest(unittest.TestCase):
+    def _apply(self, age, cached, session, model="Gemini Flash"):
+        now = time.time()
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "XDG_CACHE_HOME": directory, "AGY_STATUSLINE_LIVE_QUOTA": "1",
+        }):
+            cache = statusline_engine._quota_cache_path()
+            cache.parent.mkdir(parents=True)
+            cache.write_text(json.dumps({"ts": now - age, "retry_after": now + 600, "quota": cached}))
+            payload = {"model": model, "quota": session}
+            statusline_engine.apply_live_quota(payload)
+            return tuple(map(statusline_engine._quota_text, statusline_engine.find_quota_buckets(payload)))
+
+    def test_session_quota_wins_once_the_cache_is_too_old(self):
+        cached = {"gemini-weekly": {"remaining_fraction": 0.05}, "gemini-5h": {"remaining_fraction": 0.05}}
+        for key in ("gemini-weekly", "week_gemini"):
+            session = {key: {"remaining_fraction": 0.9}, "gemini-5h": {"reset_in_seconds": 60}}
+            with self.subTest(key=key):
+                self.assertEqual(("95%", "95%"), self._apply(10, cached, session))
+                self.assertEqual(("95% ⌛", "95% ⌛"), self._apply(200, cached, session))
+                # The session doesn't know its 5H balance, so the cache still fills it in.
+                self.assertEqual(("10%", "95% ⌛"), self._apply(172800, cached, session))
+
+    def test_old_argon_bucket_does_not_outlive_a_merged_session(self):
+        weekly, _ = self._apply(
+            172800, {"gemini-argon-wtu-weekly": {"remaining_fraction": 0.1}},
+            {"gemini-weekly": {"remaining_fraction": 0.9}}, model="Gemini 4 Argon (High)",
+        )
+        self.assertEqual("10%", weekly)
+
+
+class RefreshLockTest(unittest.TestCase):
+    def test_lock_outlasts_the_longest_refresh(self):
+        longest = statusline_engine._USAGE_JSON_TIMEOUT + statusline_engine._USAGE_TEXT_TIMEOUT
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "XDG_CACHE_HOME": directory, "AGY_STATUSLINE_LIVE_QUOTA": "1",
+        }), patch.object(statusline_engine.subprocess, "Popen") as spawn:
+            lock = statusline_engine._quota_cache_path().with_suffix(".lock")
+            lock.parent.mkdir(parents=True)
+            for age, spawned in ((longest + 1, 0), (longest + 60, 1)):
+                with self.subTest(age=age):
+                    lock.touch()
+                    then = time.time() - age
+                    os.utime(lock, (then, then))
+                    statusline_engine.apply_live_quota({})
+                    self.assertEqual(spawned, spawn.call_count)
+
+
+class PendingApprovalTest(unittest.TestCase):
+    def test_pending_approval_outranks_the_agent_state_in_every_size(self):
+        for state in ("tool_use", "idle", "working"):
+            payload = {"model": "Gemini Flash", "agent_state": state, "tool_confirmation_pending": True}
+            for size, expected in (
+                ("micro", "Gemini Flash ✋ │"), ("small", "Gemini Flash ✋ │"),
+                ("medium", "✋ approval"), ("large", "✋ State: APPROVAL"),
+            ):
+                with self.subTest(state=state, size=size):
+                    self.assertIn(expected, _render(size, payload)[1])
+                    self.assertNotIn("✋", _render(size, {**payload, "tool_confirmation_pending": False})[1])
+
+
+class MalformedPayloadTest(unittest.TestCase):
+    def test_null_and_mistyped_fields_still_render(self):
+        for fields in (
+            {"context_window": {"used_percentage": None, "total_input_tokens": None, "context_window_size": None}},
+            {"artifact_count": None, "task_count": "3"}, {"vcs": "git"}, {"quota": {"gemini-5h": None}},
+        ):
+            for size in statusline_engine.RENDERERS:
+                with self.subTest(fields=fields, size=size):
+                    self.assertIn("Gemini Flash", _render(size, {"model": "Gemini Flash", **fields})[1])
 
 
 if __name__ == "__main__":

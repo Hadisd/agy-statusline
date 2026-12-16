@@ -264,40 +264,70 @@ elif { exec 3</dev/tty; } 2>/dev/null; then
   exec 3<&-
 fi
 
+# Single-quote a path for the shell agy runs the command with, only if needed.
+shell_quote() {
+  case "$1" in
+    *[!A-Za-z0-9_./-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# Keep the oldest backup (the settings from before the first install) and the
+# newest few; re-running the installer would otherwise pile them up forever.
+KEEP_BACKUPS=5
+prune_backups() {
+  local backups=() file i
+  for file in "$SETTINGS".backup-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]; do
+    [ -f "$file" ] && backups+=("$file")
+  done
+  for ((i = 1; i < ${#backups[@]} - KEEP_BACKUPS; i++)); do
+    rm -f "${backups[$i]}"
+  done
+}
+
+fetch_failed() {
+  err "Failed to fetch $1 from GitHub."
+  err "Tip: If raw.githubusercontent.com is blocked, slow, or times out on your network,"
+  err "     clone the repository and run ./install.sh directly:"
+  err "     git clone https://github.com/Hadisd/agy-statusline.git && cd agy-statusline && ./install.sh"
+  exit 1
+}
+
 # --- run --------------------------------------------------------------------
+if ! command -v python3 >/dev/null 2>&1; then
+  err "python3 is required to run the statusline. Please install it and re-run."
+  exit 1
+fi
 ensure_jq
-mkdir -p "$AGY_DIR"
+
+# Check this before touching anything: a file jq can't parse can't be updated.
+if [ -s "$SETTINGS" ] && ! jq -e 'type == "object"' "$SETTINGS" >/dev/null 2>&1; then
+  err "$SETTINGS is not a valid JSON object (comments and trailing commas aren't supported)."
+  err "Nothing was installed. Fix the file and re-run the installer."
+  exit 1
+fi
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
 
 SRC="$SRC_DIR/awesome-statusline-$MODE.sh"
 ENGINE_SRC="$SRC_DIR/statusline_engine.py"
 
-if [ -f "$SRC" ] && [ -f "$ENGINE_SRC" ]; then
-  WRAPPER_CONTENT="$(cat "$SRC")"
-  cp "$ENGINE_SRC" "$ENGINE_DEST"
-else
+if [ ! -f "$SRC" ] || [ ! -f "$ENGINE_SRC" ]; then
   # No local checkout next to this script (e.g. running via `curl | bash`,
   # where nothing but install.sh itself was ever downloaded) — fetch the
   # two files it needs straight from GitHub instead of requiring a clone.
+  # Both land in TMP_DIR so a failed download can't break an existing install.
   info "No local checkout found — fetching from GitHub…"
-  TMP_WRAPPER="$(mktemp)"
-  if ! fetch_remote "scripts/awesome-statusline-$MODE.sh" "$TMP_WRAPPER"; then
-    rm -f "$TMP_WRAPPER"
-    err "Failed to fetch scripts/awesome-statusline-$MODE.sh from GitHub."
-    err "Tip: If raw.githubusercontent.com is blocked, slow, or times out on your network,"
-    err "     clone the repository and run ./install.sh directly:"
-    err "     git clone https://github.com/Hadisd/agy-statusline.git && cd agy-statusline && ./install.sh"
-    exit 1
-  fi
-  WRAPPER_CONTENT="$(cat "$TMP_WRAPPER")"
-  rm -f "$TMP_WRAPPER"
-  if ! fetch_remote "scripts/statusline_engine.py" "$ENGINE_DEST"; then
-    err "Failed to fetch scripts/statusline_engine.py from GitHub."
-    err "Tip: If raw.githubusercontent.com is blocked, slow, or times out on your network,"
-    err "     clone the repository and run ./install.sh directly:"
-    err "     git clone https://github.com/Hadisd/agy-statusline.git && cd agy-statusline && ./install.sh"
-    exit 1
-  fi
+  SRC="$TMP_DIR/wrapper.sh"
+  ENGINE_SRC="$TMP_DIR/statusline_engine.py"
+  fetch_remote "scripts/awesome-statusline-$MODE.sh" "$SRC" || fetch_failed "scripts/awesome-statusline-$MODE.sh"
+  fetch_remote "scripts/statusline_engine.py" "$ENGINE_SRC" || fetch_failed "scripts/statusline_engine.py"
 fi
+
+mkdir -p "$AGY_DIR"
+WRAPPER_CONTENT="$(cat "$SRC")"
+cp "$ENGINE_SRC" "$ENGINE_DEST"
 
 # Bake the theme and default effort style into the wrapper via portable bash
 # substring substitution (no sed -i, whose -i flag differs between
@@ -308,15 +338,23 @@ WRAPPER_CONTENT="${WRAPPER_CONTENT/exec python3/$EFFORT_EXPORT$'\n'exec python3}
 printf '%s\n' "$WRAPPER_CONTENT" > "$DEST"
 chmod +x "$DEST" "$ENGINE_DEST"
 
-STATUSLINE_JSON="{\"type\":\"command\",\"command\":\"bash $DEST\"}"
-if [ -f "$SETTINGS" ]; then
-  BACKUP="$SETTINGS.backup-$(date +%Y%m%d-%H%M%S)"
-  cp "$SETTINGS" "$BACKUP"
-  jq --argjson sl "$STATUSLINE_JSON" '.statusLine = $sl' "$SETTINGS" > "$SETTINGS.tmp" \
-    && mv "$SETTINGS.tmp" "$SETTINGS"
-  info "Existing settings backed up to: $BACKUP"
+COMMAND="bash $(shell_quote "$DEST")"
+NEW_SETTINGS="$TMP_DIR/settings.json"
+if [ -s "$SETTINGS" ]; then
+  jq --arg cmd "$COMMAND" '.statusLine = {type: "command", command: $cmd}' "$SETTINGS" > "$NEW_SETTINGS"
+  if ! cmp -s "$NEW_SETTINGS" "$SETTINGS"; then
+    BACKUP="$SETTINGS.backup-$(date +%Y%m%d-%H%M%S)"
+    cp -p "$SETTINGS" "$BACKUP"
+    info "Existing settings backed up to: $BACKUP"
+  fi
+  prune_backups
 else
-  jq -n --argjson sl "$STATUSLINE_JSON" '{statusLine: $sl}' > "$SETTINGS"
+  jq -n --arg cmd "$COMMAND" '{statusLine: {type: "command", command: $cmd}}' > "$NEW_SETTINGS"
+fi
+if ! cmp -s "$NEW_SETTINGS" "$SETTINGS"; then
+  # Write into the file rather than replacing it, so a symlink into a dotfiles
+  # repo and the file's permissions both survive.
+  cat "$NEW_SETTINGS" > "$SETTINGS"
 fi
 
 ok "Installed Antigravity CLI Statusline (size: $MODE, theme: $THEME, effort: $EFFORT_STYLE)"

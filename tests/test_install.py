@@ -74,6 +74,62 @@ class InstallEffortStyleTest(unittest.TestCase):
             self.assertIn("Unknown effort style", result.stderr)
             self.assertEqual(wrapper, (target / "statusline.sh").read_text())
 
+    def _install(self, target):
+        return subprocess.run(
+            ["bash", str(INSTALLER), "micro", "mocha", "dots"], stdin=subprocess.DEVNULL,
+            env={**os.environ, "AGY_CONFIG_DIR": str(target)}, capture_output=True, text=True, timeout=5,
+        )
+
+    def test_unparseable_settings_abort_before_anything_is_written(self):
+        for content in ('{\n  // comment\n  "a": 1\n}', "[]", "{"):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as directory:
+                settings = Path(directory) / "settings.json"
+                settings.write_text(content)
+                result = self._install(directory)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("not a valid JSON object", result.stderr)
+                self.assertNotIn("Installed", result.stdout)
+                self.assertEqual(["settings.json"], os.listdir(directory))
+                self.assertEqual(content, settings.read_text())
+
+    def test_awkward_config_path_and_symlinked_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "it's my config"
+            target.mkdir()
+            real = Path(directory) / "dotfiles.json"
+            real.write_text('{"custom": "preserved"}')
+            real.chmod(0o600)
+            (target / "settings.json").symlink_to(real)
+            self.assertEqual(0, self._install(target).returncode)
+            self.assertTrue((target / "settings.json").is_symlink())
+            settings = json.loads(real.read_text())
+            self.assertEqual("preserved", settings["custom"])
+            self.assertEqual(0o600, real.stat().st_mode & 0o777)
+            result = subprocess.run(
+                ["sh", "-c", settings["statusLine"]["command"]], input='{"model": "Gemini Flash"}',
+                env={**os.environ, "AGY_STATUSLINE_LIVE_QUOTA": "0"}, capture_output=True, text=True, timeout=5,
+            )
+            self.assertIn("Gemini Flash", result.stdout)
+
+    def test_backups_are_pruned_to_the_oldest_and_newest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory)
+            (target / "settings.json").write_text("{}")
+            (target / "settings.json.bak").write_text("mine")
+            for day in range(10, 20):
+                (target / f"settings.json.backup-202001{day}-000000").write_text(str(day))
+            self.assertEqual(0, self._install(target).returncode)
+            kept = sorted(p.name for p in target.glob("settings.json.backup-*"))
+            self.assertEqual(
+                [f"settings.json.backup-202001{day}-000000" for day in (10, 16, 17, 18, 19)], kept[:-1],
+            )
+            self.assertEqual("{}", (target / kept[-1]).read_text())
+            self.assertTrue((target / "settings.json.bak").exists())
+            # A re-run changes nothing, so it adds no backup but still prunes.
+            (target / "settings.json.backup-20200112-000000").write_text("12")
+            self.assertEqual(0, self._install(target).returncode)
+            self.assertEqual(kept, sorted(p.name for p in target.glob("settings.json.backup-*")))
+
     @unittest.skipUnless(shutil.which("curl"), "piped installer check requires curl")
     def test_piped_installer_prompts_on_terminal_and_saves_choice(self):
         with tempfile.TemporaryDirectory() as directory:

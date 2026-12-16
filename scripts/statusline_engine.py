@@ -9,14 +9,13 @@ Supports 4 size levels, 5 color themes, and accurate mode detection
 - medium (m)   3 lines: Balanced layout with Model, State, Mode, Artifacts, Path & Git
 - large  (l)   4 lines: Full detailed statusline with Tokens, Artifacts & Quota Bars
 
-Auto-shrinks to a narrower size if the real terminal is too narrow to fit the
-configured one (see maybe_shrink()). Run with --selftest to render every
+Drops optional detail, then steps down a size, when the rendered layout is wider
+than the terminal (see fit_layout()). Run with --selftest to render every
 size x theme combination against representative payloads as a regression check.
 """
 
 import os
 import sys
-import io
 import json
 import math
 import re
@@ -24,7 +23,7 @@ import time
 import shutil
 import subprocess
 import tempfile
-from contextlib import redirect_stdout
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
@@ -187,27 +186,35 @@ def format_reset_day(reset_iso_or_seconds: Any) -> str:
     except (ValueError, OverflowError, OSError):
         return ""
 
-def _quota_active(bucket: Dict[str, Any]) -> bool:
-    return bool(bucket) and not bucket.get("disabled")
+def _num(value: Any, default: Any = 0) -> Any:
+    """`value` if it is a finite number, else `default` (null, string, bool...)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return default
+    return value
 
-def _quota_pct(bucket: Dict[str, Any]) -> float:
-    if not _quota_active(bucket):
-        return 0.0
-    if "used_percentage" in bucket:
-        return bucket["used_percentage"]
-    if "remaining_fraction" in bucket:
-        return (1.0 - bucket["remaining_fraction"]) * 100.0
-    if "remaining_percentage" in bucket:
-        return 100.0 - bucket["remaining_percentage"]
-    return 0.0
+def _quota_used(bucket: Dict[str, Any]) -> Optional[float]:
+    """Used percentage, or None when agy doesn't say.
+
+    Since 1.5.28 agy omits the remaining fields when a bucket's balance is
+    unknown, so a missing value must not be read as "nothing used".
+    """
+    if not bucket or bucket.get("disabled"):
+        return None
+    for key, to_used in (
+        ("used_percentage", lambda v: v),
+        ("remaining_fraction", lambda v: (1.0 - v) * 100.0),
+        ("remaining_percentage", lambda v: 100.0 - v),
+    ):
+        value = _num(bucket.get(key), None)
+        if value is not None:
+            return to_used(value)
+    return None
 
 def _quota_text(bucket: Dict[str, Any]) -> str:
-    if not _quota_active(bucket):
+    used = _quota_used(bucket)
+    if used is None:
         return "N/A"
-    return f"{_quota_pct(bucket):.0f}%" + (" ⌛" if bucket.get("_stale") else "")
-
-def _quota_bar(bucket: Dict[str, Any], width: int, kind: str) -> str:
-    return generate_bar(_quota_pct(bucket), width, kind) if _quota_active(bucket) else f"{C_SUBTEXT}{'─' * width}{RESET}"
+    return f"{used:.0f}%" + (" ⌛" if bucket.get("_stale") else "")
 
 def _banked_resets(data: Dict[str, Any], *, size: str) -> str:
     """agy's banked quota resets: redeeming one refills a quota group to 100%.
@@ -215,7 +222,7 @@ def _banked_resets(data: Dict[str, Any], *, size: str) -> str:
     Shown only while you hold one: green once one can be claimed now (agy
     allows that only past a usage threshold), dimmed until then. Counts are
     uses: agy sums each reset's remaining uses into both totals. Kept short
-    (expiry lives in /usage) so no layout outgrows its auto-shrink width.
+    (expiry lives in /usage) to leave room for the quota bars.
     """
     banked = _safe_dict(data.get("banked_resets"))
     total, usable = (
@@ -282,6 +289,15 @@ def find_quota_buckets(data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
     weekly = pick(["week", "7d"])
     five_hour = pick(["five-hour", "fivehour", "5h", "5-hour"])
     return weekly, five_hour
+
+# Cached quota is marked stale, then loses to whatever the session reports.
+_CACHE_STALE_AFTER = 120
+_CACHE_TRUSTED_FOR = 300
+_USAGE_JSON_TIMEOUT = 15
+_USAGE_TEXT_TIMEOUT = 20
+# Must outlast a refresh that runs into both timeouts, or a second one starts
+# alongside it.
+_REFRESH_LOCK_EXPIRY = _USAGE_JSON_TIMEOUT + _USAGE_TEXT_TIMEOUT + 10
 
 def _quota_cache_path() -> Path:
     base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
@@ -413,7 +429,7 @@ def refresh_quota() -> int:
             try:
                 response = subprocess.run(
                     ["agy", "--log-file", log_file, "usage", "--json"],
-                    capture_output=True, text=True, check=True, timeout=15, env=env,
+                    capture_output=True, text=True, check=True, timeout=_USAGE_JSON_TIMEOUT, env=env,
                 )
                 quota = parse_usage_json(response.stdout)
             except subprocess.SubprocessError:
@@ -421,7 +437,7 @@ def refresh_quota() -> int:
             if not quota:
                 response = subprocess.run(
                     ["agy", "--log-file", log_file, "-p", "/usage", "--print-timeout", "15s"],
-                    capture_output=True, text=True, check=True, timeout=20, env=env,
+                    capture_output=True, text=True, check=True, timeout=_USAGE_TEXT_TIMEOUT, env=env,
                 )
                 quota = parse_usage_quota(response.stdout)
         if not quota:
@@ -455,7 +471,7 @@ def apply_live_quota(data: Dict[str, Any]) -> None:
         for key, bucket in cached.items():
             if not isinstance(bucket, dict):
                 continue
-            live[key] = {**bucket, "_stale": age > 120}
+            live[key] = {**bucket, "_stale": age > _CACHE_STALE_AFTER}
             reset_time = bucket.get("reset_time")
             if isinstance(reset_time, str):
                 try:
@@ -463,13 +479,20 @@ def apply_live_quota(data: Dict[str, Any]) -> None:
                     live[key]["reset_in_seconds"] = max(0, int(reset.timestamp() - now))
                 except (ValueError, OverflowError, OSError):
                     pass
-        # Cached aliases must precede session keys because selection uses order.
-        has_live_argon = any("argon" in k.lower() for k in live)
+        # The preferred source goes first because bucket selection uses order.
+        # That is the cache, until refreshes have failed for so long that the
+        # session's own values are the better guess; it then only fills gaps.
+        if age <= _CACHE_TRUSTED_FOR:
+            first, second = live, quota
+        else:
+            first = {k: b for k, b in quota.items() if _quota_used(_safe_dict(b)) is not None}
+            second = live
+        has_argon = not first or any("argon" in k.lower() for k in first)
         data["quota"] = {
-            **live,
+            **first,
             **{
-                key: bucket for key, bucket in quota.items()
-                if key not in live and (has_live_argon or "argon" not in key.lower())
+                key: bucket for key, bucket in second.items()
+                if key not in first and (has_argon or "argon" not in key.lower())
             },
         }
     if age < 60 or now < state.get("retry_after", 0):
@@ -477,7 +500,7 @@ def apply_live_quota(data: Dict[str, Any]) -> None:
     lock = _quota_cache_path().with_suffix(".lock")
     try:
         lock.parent.mkdir(parents=True, exist_ok=True)
-        if lock.exists() and now - lock.stat().st_mtime > 30:
+        if lock.exists() and now - lock.stat().st_mtime > _REFRESH_LOCK_EXPIRY:
             lock.unlink(missing_ok=True)
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(fd)
@@ -558,13 +581,17 @@ def _format_model_name(data: Dict[str, Any], *, size: str) -> str:
         return f"Orchestrator · {planner}" if planner else "Orchestrator"
     return name
 
+def _clip(text: str, max_len: int) -> str:
+    return text if len(text) <= max_len else text[:max_len - 1] + "…"
+
 def format_dir_path(cwd: str, max_len: Optional[int] = None) -> str:
     home = os.path.expanduser("~")
     dir_path = "~" if cwd == home else (f"~{cwd[len(home):]}" if cwd.startswith(home + "/") else cwd)
     if max_len and len(dir_path) > max_len:
         parts = [p for p in dir_path.split("/") if p]
-        tail = "/".join(parts[-2:]) if len(parts) >= 2 else dir_path
-        dir_path = f"…/{tail}"
+        dir_path = f"…/{'/'.join(parts[-2:])}"
+        if len(dir_path) > max_len:
+            dir_path = f"…/{_clip(parts[-1], max_len - 2)}"
     return dir_path
 
 def resolve_execution_mode(data: Dict[str, Any]) -> str:
@@ -657,14 +684,16 @@ def _parse_git_branch(header: str) -> str:
             break
     return summary.split("...", 1)[0].strip() or "HEAD"
 
-def get_git_status(cwd: str, vcs_payload: Optional[Dict[str, Any]] = None) -> Tuple[str, str, Dict[str, int], str]:
-    """Returns (branch, git_disp, counts, mod_disp).
+_NO_GIT_COUNTS = {"staged": 0, "unstaged": 0, "untracked": 0, "conflicted": 0}
 
-    mod_disp is the dirty/clean indicator (📝 symbols or ✅) split out on its
-    own so callers can place it at the end of the line instead of stuck
-    right after the branch name.
+def get_git_status(cwd: str, vcs_payload: Any = None) -> Tuple[str, Dict[str, int], str]:
+    """Returns (branch, counts, mod_disp); branch is "" outside a repo.
+
+    mod_disp is the dirty/clean indicator (📝 symbols or ✅), separate so
+    callers can place it at the end of the line.
     """
-    branch = (vcs_payload.get("branch") if vcs_payload else None)
+    vcs = _safe_dict(vcs_payload)
+    branch = str(vcs.get("branch") or "")
     try:
         # Single git call with timeout: this runs on every prompt render, so
         # avoiding extra git invocations keeps redraws fast and non-blocking.
@@ -673,7 +702,7 @@ def get_git_status(cwd: str, vcs_payload: Optional[Dict[str, Any]] = None) -> Tu
             capture_output=True, text=True, check=False, timeout=2, env=GIT_ENV
         )
         if status_proc.returncode != 0:
-            return "", "", {"staged": 0, "unstaged": 0, "untracked": 0, "conflicted": 0}, ""
+            return "", dict(_NO_GIT_COUNTS), ""
 
         status_raw = status_proc.stdout
 
@@ -693,12 +722,14 @@ def get_git_status(cwd: str, vcs_payload: Optional[Dict[str, Any]] = None) -> Tu
         # "conflicted" (e.g. plain "A" is just staged-add), so they're
         # matched as a fixed set of codes rather than folded into the
         # staged/unstaged checks below, which would otherwise silently drop
-        # them (X="U"/Y="U" isn't in "MADRC" or "MD") and render mid-conflict
-        # repos as "Clean".
+        # them (X="U"/Y="U" isn't in change_codes) and render mid-conflict
+        # repos as "Clean". The second column takes the same codes as the
+        # first: "T" is a type change, " A" comes from `git add -N`.
         conflict_codes = {"UU", "AA", "DD", "AU", "UA", "UD", "DU"}
+        change_codes = "MTADRC"
         conflicted = sum(1 for l in status_lines if l[:2] in conflict_codes)
-        staged = sum(1 for l in status_lines if l[:2] not in conflict_codes and l[0] in "MADRC")
-        unstaged = sum(1 for l in status_lines if l[:2] not in conflict_codes and l[1] in "MD")
+        staged = sum(1 for l in status_lines if l[:2] not in conflict_codes and l[0] in change_codes)
+        unstaged = sum(1 for l in status_lines if l[:2] not in conflict_codes and l[1] in change_codes)
         untracked = sum(1 for l in status_lines if l.startswith("??"))
 
         counts = {
@@ -717,15 +748,11 @@ def get_git_status(cwd: str, vcs_payload: Optional[Dict[str, Any]] = None) -> Tu
             if untracked > 0: symbols += f"{C_SUBTEXT}?{RESET}"
             mod_disp = f"📝{symbols}"
 
-        git_disp = f"{C_GREEN}🌿({branch}){RESET}{format_git_sync(counts)}{mod_disp}"
-
-        return branch, git_disp, counts, mod_disp
+        return branch, counts, mod_disp
     except Exception:
         if branch:
-            dirty = vcs_payload.get("dirty", False) if vcs_payload else False
-            mod_disp = f"{C_YELLOW}📝{RESET}" if dirty else f"{C_GREEN}✅{RESET}"
-            return branch, f"{C_GREEN}🌿({branch}){RESET}{mod_disp}", {"staged": 0, "unstaged": 0, "untracked": 0, "conflicted": 0}, mod_disp
-        return "", "", {"staged": 0, "unstaged": 0, "untracked": 0, "conflicted": 0}, ""
+            return branch, dict(_NO_GIT_COUNTS), f"{C_YELLOW}📝{RESET}" if vcs.get("dirty") else f"{C_GREEN}✅{RESET}"
+        return "", dict(_NO_GIT_COUNTS), ""
 
 _AGENT_STATES = {
     "thinking": ("🤔", "thinking"),
@@ -738,6 +765,10 @@ _AGENT_STATES = {
 }
 
 def _agent_state_info(data: Dict[str, Any]) -> Optional[Tuple[str, str, str]]:
+    # agy keeps reporting tool_use (or idle, when a subagent is the one asking)
+    # while a tool call waits for approval, so this flag outranks the state.
+    if data.get("tool_confirmation_pending") is True:
+        return "✋", BOLD + C_YELLOW, "approval"
     state = str(data.get("agent_state") or "").lower()
     entry = _AGENT_STATES.get(state)
     if not entry:
@@ -765,137 +796,146 @@ def _format_agent_state(data: Dict[str, Any], *, include_label: bool) -> str:
     suffix = f" {label}" if include_label else ""
     return f" {color}{glyph}{suffix}{RESET}"
 
-def render_small(data: Dict[str, Any]):
+# Layouts return their lines as one string. `tight` trades detail for width:
+# 1 drops the clock and shortens long paths, 2 also halves the bars, clips the
+# path and branch further and shortens count labels, 3 also drops the quota reset times.
+
+def _join(lines: List[str]) -> str:
+    return "\n".join(f"{line}{CLR}" for line in lines)
+
+def _clock(tight: int) -> str:
+    return "" if tight else f"{C_SUBTEXT}🕒 {time.strftime('%H:%M:%S')}{RESET}"
+
+def _context_pct(data: Dict[str, Any]) -> float:
+    return _num(_safe_dict(data.get("context_window")).get("used_percentage"))
+
+def _pct_disp(text: str, pct: float, color: Any) -> str:
+    return f"{BOLD}{_ansi(color(pct))}{text}{RESET}{_warn_icon(pct)}"
+
+def _context_disp(data: Dict[str, Any], *, size: str, tight: int = 0) -> str:
+    pct = _context_pct(data)
+    value = _pct_disp(f"{pct:.0f}%", pct, get_context_color)
+    if size == "micro":
+        return f"{C_PINK}Ctx{RESET} {value}"
+    label = "Context" if size == "medium" else "Ctx"
+    return f"🧠 {C_PINK}{label}{RESET} {generate_bar(pct, 5 if tight >= 2 else 10, 'ctx')} {value}"
+
+def _quota_disp(bucket: Dict[str, Any], kind: str, *, size: str, tight: int = 0) -> str:
+    used = _quota_used(bucket)
+    pct = used or 0.0
+    color, label_color, label, icon = (
+        (get_5h_color, C_LAVENDER, "5H", "⏱️") if kind == "5h" else (get_7d_color, C_YELLOW, "7D", "📅")
+    )
+    value = _pct_disp(_quota_text(bucket), pct, color)
+    if size == "micro":
+        return f"{label_color}{label}{RESET} {value}"
+
+    width = 5 if tight >= 2 else (12 if size == "large" else 10)
+    bar = f"{C_SUBTEXT}{'─' * width}{RESET}" if used is None else generate_bar(pct, width, kind)
+    reset = ""
+    if used is not None and tight < 3:
+        if kind == "5h":
+            reset = format_time_remaining(_num(bucket.get("reset_in_seconds"), None))
+        else:
+            reset = format_reset_day(bucket.get("reset_time") or bucket.get("reset_in_seconds"))
+    suffix = f" ({reset})" if reset else ""
+    if size == "large":
+        return f"{icon} {label} Quota: {value} [{bar}]{suffix}"
+    return f"{label_color}{label}{RESET} {bar} {value}{suffix}"
+
+def _quota_disps(data: Dict[str, Any], *, size: str, tight: int = 0) -> List[str]:
+    weekly, five_hour = find_quota_buckets(data)
+    return [
+        _quota_disp(five_hour, "5h", size=size, tight=tight),
+        _quota_disp(weekly, "7d", size=size, tight=tight),
+    ]
+
+def _usage_line(data: Dict[str, Any], *, size: str, tight: int) -> str:
+    return f" {_pipe()} ".join(filter(None, [
+        _context_disp(data, size=size, tight=tight),
+        *_quota_disps(data, size=size, tight=tight),
+        _banked_resets(data, size=size),
+        _clock(tight),
+    ]))
+
+def _workspace(data: Dict[str, Any]) -> Tuple[str, Tuple[str, Dict[str, int], str]]:
+    """(cwd, git status), kept on `data` so refitting doesn't rerun git."""
+    if "_workspace" not in data:
+        cwd = _safe_dict(data.get("workspace")).get("current_dir") or data.get("cwd") or os.getcwd()
+        data["_workspace"] = (cwd, get_git_status(cwd, data.get("vcs")))
+    return data["_workspace"]
+
+def _branch_label(branch: str, tight: int) -> str:
+    return _clip(branch, 20) if tight >= 2 else branch
+
+def _branch_disp(branch: str, counts: Dict[str, int], tight: int) -> str:
+    return f"{C_GREEN}🌿({_branch_label(branch, tight)}){RESET}{format_git_sync(counts)}" if branch else ""
+
+def render_small(data: Dict[str, Any], tight: int = 0) -> str:
     model_name = _format_model_name(data, size="small")
     state_str = _format_agent_state(data, include_label=False)
     model_disp = f"{_model_icon(data)} {BOLD}{C_TEAL}{model_name}{RESET}{state_str}"
 
+    cwd, (branch, counts, dirty_disp) = _workspace(data)
+    dir_path = format_dir_path(cwd, max_len=20 if tight >= 2 else 40)
+    artifacts, tasks = _num(data.get("artifact_count")), _num(data.get("task_count"))
     exec_mode = resolve_execution_mode(data)
-    mode_disp = f"{mode_color(exec_mode)}🎯 {exec_mode.upper()}{RESET}" if exec_mode not in _QUIET_MODES else ""
+    location = " ".join(filter(None, [
+        f"📂 {C_SUBTEXT}{dir_path}{RESET}",
+        _branch_disp(branch, counts, tight),
+        f"{C_LAVENDER}📄{artifacts}{RESET}" if artifacts > 0 else "",
+        f"{C_PEACH}⚙️{tasks}{RESET}" if tasks > 0 else "",
+        dirty_disp,
+        f"{mode_color(exec_mode)}🎯 {exec_mode.upper()}{RESET}" if exec_mode not in _QUIET_MODES else "",
+    ]))
+    return _join([f"{model_disp} {_pipe()} {location}", _usage_line(data, size="small", tight=tight)])
 
-    cwd = _safe_dict(data.get("workspace")).get("current_dir") or data.get("cwd") or os.getcwd()
-    dir_path = format_dir_path(cwd, max_len=40)
-    dir_disp = f"📂 {C_SUBTEXT}{dir_path}{RESET}"
-
-    _, git_disp, _, dirty_disp = get_git_status(cwd, data.get("vcs"))
-    branch_disp = git_disp[:-len(dirty_disp)] if git_disp and dirty_disp and git_disp.endswith(dirty_disp) else git_disp
-
-    artifacts = data.get("artifact_count", 0)
-    tasks = data.get("task_count", 0)
-    art_parts = []
-    if artifacts > 0:
-        art_parts.append(f"{C_LAVENDER}📄{artifacts}{RESET}")
-    if tasks > 0:
-        art_parts.append(f"{C_PEACH}⚙️{tasks}{RESET}")
-
-    art_disp = (" " + " ".join(art_parts)) if art_parts else ""
-    git_part = f" {branch_disp}" if branch_disp else ""
-    dirty_part = f" {dirty_disp}" if dirty_disp else ""
-    mode_part = f" {mode_disp}" if mode_disp else ""
-
-    sep = _pipe()
-    line1 = f"{model_disp} {sep} {dir_disp}{git_part}{art_disp}{dirty_part}{mode_part}"
-
-    ctx_pct = _safe_dict(data.get("context_window")).get("used_percentage", 0.0)
-    cr, cg, cb = get_context_color(ctx_pct)
-    ctx_disp = f"🧠 {C_PINK}Ctx{RESET} {generate_bar(ctx_pct, 10, 'ctx')} {BOLD}\033[38;2;{cr};{cg};{cb}m{ctx_pct:.0f}%{RESET}{_warn_icon(ctx_pct)}"
-
-    w_data, f_data = find_quota_buckets(data)
-
-    f_pct = _quota_pct(f_data) if f_data else 0.0
-    f_reset = format_time_remaining(f_data.get("reset_in_seconds")) if _quota_active(f_data) and f_data.get("reset_in_seconds") else ""
-    fr, fg, fb = get_5h_color(f_pct)
-    f_disp = f"{C_LAVENDER}5H{RESET} {_quota_bar(f_data, 10, '5h')} {BOLD}\033[38;2;{fr};{fg};{fb}m{_quota_text(f_data)}{RESET}{_warn_icon(f_pct)}" + (f" ({f_reset})" if f_reset else "")
-
-    w_pct = _quota_pct(w_data) if w_data else 0.0
-    w_reset = format_reset_day(w_data.get("reset_time") or w_data.get("reset_in_seconds")) if _quota_active(w_data) else ""
-    wr, wg, wb = get_7d_color(w_pct)
-    w_disp = f"{C_YELLOW}7D{RESET} {_quota_bar(w_data, 10, '7d')} {BOLD}\033[38;2;{wr};{wg};{wb}m{_quota_text(w_data)}{RESET}{_warn_icon(w_pct)}" + (f" ({w_reset})" if w_reset else "")
-
-    banked = _banked_resets(data, size="small")
-    line2 = f" {sep} ".join(filter(None, [ctx_disp, f_disp, w_disp, banked, f"{C_SUBTEXT}🕒 {time.strftime('%H:%M:%S')}{RESET}"]))
-    print(f"{line1}{CLR}\n{line2}{CLR}")
-
-def render_medium(data: Dict[str, Any]):
+def render_medium(data: Dict[str, Any], tight: int = 0) -> str:
     sep = _pipe()
     model_name = _format_model_name(data, size="medium")
     state_str = _format_agent_state(data, include_label=True)
-    model_disp = f"{_model_icon(data)} {BOLD}{C_TEAL}{model_name}{RESET}{state_str}"
 
+    artifacts, tasks = _num(data.get("artifact_count")), _num(data.get("task_count"))
     exec_mode = resolve_execution_mode(data)
-    mode_disp = f" {sep} 🎯 {mode_color(exec_mode)}{exec_mode.upper()}{RESET}" if exec_mode not in _QUIET_MODES else ""
-
-    tasks = data.get("task_count", 0)
-    artifacts = data.get("artifact_count", 0)
-    task_parts = []
+    line1 = [f"{_model_icon(data)} {BOLD}{C_TEAL}{model_name}{RESET}{state_str}"]
     if artifacts > 0:
-        task_parts.append(f"{C_LAVENDER}📄 Artifacts {artifacts}{RESET}")
+        line1.append(f"{C_LAVENDER}📄{'' if tight >= 2 else ' Artifacts '}{artifacts}{RESET}")
     if tasks > 0:
-        task_parts.append(f"{C_PEACH}⚙️ Tasks {tasks}{RESET}")
-    task_disp = (f" {sep} " + f" {sep} ".join(task_parts)) if task_parts else f" {sep} {C_SUBTEXT}📄 Artifacts 0{RESET}"
+        line1.append(f"{C_PEACH}⚙️{'' if tight >= 2 else ' Tasks '}{tasks}{RESET}")
+    if len(line1) == 1 and not tight:
+        line1.append(f"{C_SUBTEXT}📄 Artifacts 0{RESET}")
+    if exec_mode not in _QUIET_MODES:
+        line1.append(f"🎯 {mode_color(exec_mode)}{exec_mode.upper()}{RESET}")
 
-    line1 = f"{model_disp}{task_disp}{mode_disp}"
+    cwd, (branch, counts, dirty_disp) = _workspace(data)
+    dir_path = format_dir_path(cwd, max_len=24 if tight >= 2 else 48)
+    line2 = f"📂 {C_SUBTEXT}{dir_path}{RESET} {_branch_disp(branch, counts, tight)}{dirty_disp}"
 
-    cwd = _safe_dict(data.get("workspace")).get("current_dir") or data.get("cwd") or os.getcwd()
-    dir_path = format_dir_path(cwd, max_len=48)
-    dir_disp = f"📂 {C_SUBTEXT}{dir_path}{RESET}"
+    return _join([f" {sep} ".join(line1), line2, _usage_line(data, size="medium", tight=tight)])
 
-    _, git_disp, _, _ = get_git_status(cwd, data.get("vcs"))
-
-    line2 = f"{dir_disp} {git_disp}"
-
-    ctx_pct = _safe_dict(data.get("context_window")).get("used_percentage", 0.0)
-    cr, cg, cb = get_context_color(ctx_pct)
-    ctx_disp = f"🧠 {C_PINK}Context{RESET} {generate_bar(ctx_pct, 10, 'ctx')} {BOLD}\033[38;2;{cr};{cg};{cb}m{ctx_pct:.0f}%{RESET}{_warn_icon(ctx_pct)}"
-
-    w_data, f_data = find_quota_buckets(data)
-
-    f_pct = _quota_pct(f_data) if f_data else 0.0
-    f_reset = format_time_remaining(f_data.get("reset_in_seconds")) if _quota_active(f_data) and f_data.get("reset_in_seconds") else ""
-    fr, fg, fb = get_5h_color(f_pct)
-    f_disp = f"{C_LAVENDER}5H{RESET} {_quota_bar(f_data, 10, '5h')} {BOLD}\033[38;2;{fr};{fg};{fb}m{_quota_text(f_data)}{RESET}{_warn_icon(f_pct)}" + (f" ({f_reset})" if f_reset else "")
-
-    w_pct = _quota_pct(w_data) if w_data else 0.0
-    w_reset = format_reset_day(w_data.get("reset_time") or w_data.get("reset_in_seconds")) if _quota_active(w_data) else ""
-    wr, wg, wb = get_7d_color(w_pct)
-    w_disp = f"{C_YELLOW}7D{RESET} {_quota_bar(w_data, 10, '7d')} {BOLD}\033[38;2;{wr};{wg};{wb}m{_quota_text(w_data)}{RESET}{_warn_icon(w_pct)}" + (f" ({w_reset})" if w_reset else "")
-
-    banked = _banked_resets(data, size="medium")
-    line3 = f" {sep} ".join(filter(None, [ctx_disp, f_disp, w_disp, banked, f"{C_SUBTEXT}🕒 {time.strftime('%H:%M:%S')}{RESET}"]))
-    print(f"{line1}{CLR}\n{line2}{CLR}\n{line3}{CLR}")
-
-def render_large(data: Dict[str, Any]):
+def render_large(data: Dict[str, Any], tight: int = 0) -> str:
     sep = _pipe()
     model_name = _format_model_name(data, size="large")
     model_disp = f"{_model_icon(data)} Model: {BOLD}{C_TEAL}{model_name}{RESET}"
 
     info = _agent_state_info(data)
-    if info:
-        state_icon, _, label = info
-        state_label = label.upper()
-    else:
-        state_icon, state_label = "💤", "IDLE"
-    state_disp = f"{state_icon} State: {C_PINK}{state_label}{RESET}"
+    state_icon, _, state_label = info if info else ("💤", "", "idle")
+    state_color = BOLD + C_YELLOW if state_label == "approval" else C_PINK
+    state_disp = f"{state_icon} State: {state_color}{state_label.upper()}{RESET}"
 
     exec_mode = resolve_execution_mode(data)
-    mode_str = exec_mode.upper() if exec_mode else "DEFAULT"
-    mode_disp = f"🎯 Mode: {mode_color(exec_mode)}{mode_str}{RESET}"
+    mode_disp = f"🎯 Mode: {mode_color(exec_mode)}{exec_mode.upper() or 'DEFAULT'}{RESET}"
+    art_disp = f"📄 Artifacts: {C_LAVENDER}{_num(data.get('artifact_count'))}{RESET}"
+    line1 = f" {sep} ".join([model_disp, state_disp, art_disp, mode_disp])
 
-    artifacts = data.get("artifact_count", 0)
-    art_disp = f" {sep} 📄 Artifacts: {C_LAVENDER}{artifacts}{RESET}"
-
-    line1 = f"{model_disp} {sep} {state_disp}{art_disp} {sep} {mode_disp}"
-
-    cwd = _safe_dict(data.get("workspace")).get("current_dir") or data.get("cwd") or os.getcwd()
-    dir_path = format_dir_path(cwd)
-    dir_disp = f"📂 Workspace: {C_SUBTEXT}{dir_path}{RESET}"
-
-    branch, _, counts, _ = get_git_status(cwd, data.get("vcs"))
+    cwd, (branch, counts, _) = _workspace(data)
+    line2 = f"📂 Workspace: {C_SUBTEXT}{format_dir_path(cwd, max_len=48 if tight else None)}{RESET}"
     if branch:
-        branch_disp = f"{C_GREEN}{branch}{RESET}{format_git_sync(counts)}"
-        staged, unstaged, untracked = counts["staged"], counts["unstaged"], counts["untracked"]
-        conflicted = counts.get("conflicted", 0)
-        if staged == 0 and unstaged == 0 and untracked == 0 and conflicted == 0:
+        branch_disp = f"{C_GREEN}{_branch_label(branch, tight)}{RESET}{format_git_sync(counts)}"
+        staged, unstaged, untracked, conflicted = (
+            counts[key] for key in ("staged", "unstaged", "untracked", "conflicted")
+        )
+        if not any((staged, unstaged, untracked, conflicted)):
             git_disp = f"🌿 Git: {branch_disp} {C_GREEN}✅ Clean{RESET}"
         else:
             conflict_part = f", conflicted: {C_RED}{conflicted}{RESET}" if conflicted else ""
@@ -905,67 +945,39 @@ def render_large(data: Dict[str, Any]):
                 f"(staged: {C_GREEN}{staged}{RESET}, unstaged: {C_YELLOW}{unstaged}{RESET}, untracked: {C_SUBTEXT}{untracked}{RESET}{conflict_part}) "
                 f"{status_label}"
             )
-    else:
-        git_disp = ""
-
-    line2 = f"{dir_disp} {sep} {git_disp}" if git_disp else dir_disp
+        line2 += f" {sep} {git_disp}"
 
     ctx = _safe_dict(data.get("context_window"))
-    ctx_pct = ctx.get("used_percentage", 0.0)
-    cr, cg, cb = get_context_color(ctx_pct)
-
-    total_in = ctx.get("total_input_tokens", 0)
-    total_out = ctx.get("total_output_tokens", 0)
-    used_tok = total_in + total_out
-    ctx_size = ctx.get("context_window_size", 1048576)
+    ctx_pct = _context_pct(data)
+    used_tok = _num(ctx.get("total_input_tokens")) + _num(ctx.get("total_output_tokens"))
+    ctx_size = _num(ctx.get("context_window_size"), 1048576)
     used_k = f"{used_tok/1000.0:.1f}k" if used_tok > 0 else "0k"
     size_m = f"{ctx_size/1048576.0:.1f}M" if ctx_size >= 1048576 else f"{ctx_size/1000.0:.0f}k"
-
-    ctx_bar = generate_bar(ctx_pct, 20, "ctx")
-    line3 = f"🧠 Context Window: {BOLD}\033[38;2;{cr};{cg};{cb}m{ctx_pct:.1f}%{RESET}{_warn_icon(ctx_pct)} [{ctx_bar}] ({used_k} / {size_m} tokens)"
-    # The quota line already fills large's 100-column budget; this one has room.
+    # Not "used / size": since 1.5.30 agy's percentage is relative to the
+    # auto-compaction limit, so it doesn't equal tokens over window size.
+    line3 = (
+        f"🧠 Context Window: {_pct_disp(f'{ctx_pct:.1f}%', ctx_pct, get_context_color)} "
+        f"[{generate_bar(ctx_pct, 20, 'ctx')}] ({used_k} tokens, {size_m} window)"
+    )
+    # The quota line is already the widest one; this one has room.
     banked = _banked_resets(data, size="large")
     if banked:
         line3 += f" {sep} {banked}"
 
-    w_data, f_data = find_quota_buckets(data)
+    line4 = f" {sep} ".join(filter(None, [*_quota_disps(data, size="large", tight=tight), _clock(tight)]))
+    return _join([line1, line2, line3, line4])
 
-    f_pct = _quota_pct(f_data) if f_data else 0.0
-    f_reset = format_time_remaining(f_data.get("reset_in_seconds")) if _quota_active(f_data) and f_data.get("reset_in_seconds") else ""
-    fr, fg, fb = get_5h_color(f_pct)
-    f_disp = f"⏱️ 5H Quota: {BOLD}\033[38;2;{fr};{fg};{fb}m{_quota_text(f_data)}{RESET}{_warn_icon(f_pct)} [{_quota_bar(f_data, 12, '5h')}]" + (f" ({f_reset})" if f_reset else "")
-
-    w_pct = _quota_pct(w_data) if w_data else 0.0
-    w_reset = format_reset_day(w_data.get("reset_time") or w_data.get("reset_in_seconds")) if _quota_active(w_data) else ""
-    wr, wg, wb = get_7d_color(w_pct)
-    w_disp = f"📅 7D Quota: {BOLD}\033[38;2;{wr};{wg};{wb}m{_quota_text(w_data)}{RESET}{_warn_icon(w_pct)} [{_quota_bar(w_data, 12, '7d')}]" + (f" ({w_reset})" if w_reset else "")
-
-    line4 = f" {sep} ".join([f_disp, w_disp, f"{C_SUBTEXT}🕒 {time.strftime('%H:%M:%S')}{RESET}"])
-    print(f"{line1}{CLR}\n{line2}{CLR}\n{line3}{CLR}\n{line4}{CLR}")
-
-def render_micro(data: Dict[str, Any]):
+def render_micro(data: Dict[str, Any], tight: int = 0) -> str:
     """1-line, no-bars layout for very cramped panes (tmux/screen status
-    bars, split panes): model name plus Ctx/5H/7D percentages only."""
-    sep = _pipe()
+    bars, split panes): model name plus Ctx/5H/7D percentages only, and a ✋
+    while agy waits for an approval."""
     model_name = _format_model_name(data, size="micro")
     model_disp = f"{_model_icon(data)} {BOLD}{C_TEAL}{model_name}{RESET}"
-
-    ctx_pct = _safe_dict(data.get("context_window")).get("used_percentage", 0.0)
-    cr, cg, cb = get_context_color(ctx_pct)
-    ctx_disp = f"{C_PINK}Ctx{RESET} {BOLD}\033[38;2;{cr};{cg};{cb}m{ctx_pct:.0f}%{RESET}{_warn_icon(ctx_pct)}"
-
-    w_data, f_data = find_quota_buckets(data)
-
-    f_pct = _quota_pct(f_data) if f_data else 0.0
-    fr, fg, fb = get_5h_color(f_pct)
-    f_disp = f"{C_LAVENDER}5H{RESET} {BOLD}\033[38;2;{fr};{fg};{fb}m{_quota_text(f_data)}{RESET}{_warn_icon(f_pct)}"
-
-    w_pct = _quota_pct(w_data) if w_data else 0.0
-    wr, wg, wb = get_7d_color(w_pct)
-    w_disp = f"{C_YELLOW}7D{RESET} {BOLD}\033[38;2;{wr};{wg};{wb}m{_quota_text(w_data)}{RESET}{_warn_icon(w_pct)}"
-
-    line1 = f" {sep} ".join([model_disp, ctx_disp, f_disp, w_disp])
-    print(f"{line1}{CLR}")
+    if data.get("tool_confirmation_pending") is True:
+        model_disp += _format_agent_state(data, include_label=False)
+    return _join([f" {_pipe()} ".join([
+        model_disp, _context_disp(data, size="micro"), *_quota_disps(data, size="micro"),
+    ])])
 
 RENDERERS = {
     "small": render_small,
@@ -979,8 +991,13 @@ def canonical_size(size: str) -> str:
     size = _SIZE_ALIASES.get(size, size)
     return size if size in RENDERERS else "large"
 
-_SHRINK_ORDER = ["large", "medium", "small", "micro"]
-_SIZE_MIN_WIDTH = {"large": 100, "medium": 72, "small": 56, "micro": 0}
+# Widest first. Within a size, optional detail goes before the size steps down.
+_FIT_ORDER = [
+    ("large", 0), ("large", 1),
+    ("medium", 0), ("medium", 1), ("medium", 2), ("medium", 3),
+    ("small", 0), ("small", 1), ("small", 2), ("small", 3),
+    ("micro", 0),
+]
 
 def get_terminal_width(default: int = 200) -> int:
     """Best-effort real terminal width, even though stdout is piped/captured
@@ -999,21 +1016,38 @@ def get_terminal_width(default: int = 200) -> int:
     except Exception:
         return default
 
-def maybe_shrink(size: str, width: Any = None) -> str:
-    """Auto-downgrade to a narrower layout if the terminal can't fit the
-    configured one, so a wide layout doesn't wrap/break in a narrow pane.
-    `width` is the payload's "terminal_width", the real width agy reports;
-    older versions don't send it, so the terminal is probed instead.
-    Thresholds are a rough heuristic (not an exact rendered-width
-    measurement), tuned to each layout's roughly-fixed-width content.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+def visible_width(line: str) -> int:
+    """Terminal columns `line` takes up, ignoring its color codes."""
+    width = 0
+    previous = 0
+    for char in _ANSI_RE.sub("", line):
+        if char == "\ufe0f":  # emoji presentation: ⚠, ⚙ and ⏱ widen to 2
+            width += 2 - previous
+            previous = 2
+            continue
+        if unicodedata.combining(char) or unicodedata.category(char) == "Cf":
+            continue
+        previous = 2 if unicodedata.east_asian_width(char) in "WF" else 1
+        width += previous
+    return width
+
+def fit_layout(size: str, data: Dict[str, Any]) -> str:
+    """Render `size`, or the most detailed layout below it that fits, so lines
+    don't wrap in a narrow pane. "terminal_width" in the payload is the real
+    width agy reports; older versions don't send it, so the terminal is probed
+    instead. micro is the last resort and is used even if it doesn't fit.
     """
+    width = data.get("terminal_width")
     if isinstance(width, bool) or not isinstance(width, int) or width <= 0:
         width = get_terminal_width()
-    idx = _SHRINK_ORDER.index(size)
-    for candidate in _SHRINK_ORDER[idx:]:
-        if width >= _SIZE_MIN_WIDTH[candidate]:
-            return candidate
-    return "micro"
+    rendered = ""
+    for candidate, tight in _FIT_ORDER[_FIT_ORDER.index((size, 0)):]:
+        rendered = RENDERERS[candidate](data, tight)
+        if all(visible_width(line) <= width for line in rendered.split("\n")):
+            break
+    return rendered
 
 # Quota block copied verbatim from an agy 1.1.25 statusline payload, so the
 # selftest exercises the real key spelling and the real value encoding
@@ -1067,7 +1101,12 @@ def selftest() -> bool:
             "quota": _LIVE_QUOTA,
             "banked_resets": {"total_remaining": 2, "claimable_count": 1, "soonest_expire_time": "2026-12-10T00:00:00Z"},
         },
-        {"model": "bare-string-model", "agent_state": "thinking"},
+        {"model": "bare-string-model", "agent_state": "thinking", "tool_confirmation_pending": True},
+        {
+            "model": None, "agent_state": None, "vcs": "git", "artifact_count": None, "task_count": None,
+            "context_window": {"used_percentage": None, "total_input_tokens": None, "context_window_size": None},
+            "quota": {"gemini-5h": {"remaining_fraction": None}, "gemini-weekly": None},
+        },
     ]
     ok = _test_bucket_scoping()
     for size in RENDERERS:
@@ -1075,8 +1114,7 @@ def selftest() -> bool:
             apply_theme(theme)
             for payload in sample_payloads:
                 try:
-                    with redirect_stdout(io.StringIO()):
-                        RENDERERS[size](payload)
+                    RENDERERS[size](dict(payload))
                 except Exception as e:
                     ok = False
                     print(f"FAIL size={size} theme={theme} payload_keys={list(payload.keys())}: {e!r}", file=sys.stderr)
@@ -1109,12 +1147,11 @@ def main():
 
     size = canonical_size(size)
     data = read_stdin_json()
-    if "--no-autoshrink" not in sys.argv and os.environ.get("AGY_STATUSLINE_NO_AUTOSHRINK") != "1":
-        size = maybe_shrink(size, data.get("terminal_width"))
-    apply_live_quota(data)
+    autoshrink = "--no-autoshrink" not in sys.argv and os.environ.get("AGY_STATUSLINE_NO_AUTOSHRINK") != "1"
 
     try:
-        RENDERERS[size](data)
+        apply_live_quota(data)
+        print(fit_layout(size, data) if autoshrink else RENDERERS[size](data))
     except Exception:
         # Antigravity's payload schema is undocumented and can change without
         # notice — never let a render bug take down the whole prompt line.
