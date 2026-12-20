@@ -829,5 +829,85 @@ class MalformedPayloadTest(unittest.TestCase):
                     self.assertIn("Gemini Flash", _render(size, {"model": "Gemini Flash", **fields})[1])
 
 
+class ClockJumpTest(unittest.TestCase):
+    """The system clock going back must not freeze quota until it catches up."""
+
+    def _render_with(self, state, lock_age=None):
+        now = time.time()
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "XDG_CACHE_HOME": directory, "AGY_STATUSLINE_LIVE_QUOTA": "1",
+        }), patch.object(statusline_engine.subprocess, "Popen") as spawn:
+            cache = statusline_engine._quota_cache_path()
+            cache.parent.mkdir(parents=True)
+            cache.write_text(json.dumps({key: now + value for key, value in state.items()} | {
+                "quota": {"gemini-5h": {"remaining_fraction": 0.05}},
+            }))
+            if lock_age is not None:
+                lock = cache.with_suffix(".lock")
+                lock.touch()
+                os.utime(lock, (now - lock_age, now - lock_age))
+            payload = {"model": "Gemini Flash", "quota": {"gemini-5h": {"remaining_fraction": 0.9}}}
+            statusline_engine.apply_live_quota(payload)
+            _, five_hour = statusline_engine.find_quota_buckets(payload)
+            return spawn.call_count, statusline_engine._quota_text(five_hour)
+
+    def test_cache_from_the_future_counts_as_too_old(self):
+        self.assertEqual((1, "10%"), self._render_with({"ts": 172800}))
+        self.assertEqual((0, "95%"), self._render_with({"ts": -10}))
+
+    def test_retry_delay_from_the_future_is_ignored(self):
+        self.assertEqual(1, self._render_with({"ts": -600, "retry_after": 172800})[0])
+        self.assertEqual(0, self._render_with({"ts": -600, "retry_after": 30})[0])
+
+    def test_lock_from_the_future_expires(self):
+        self.assertEqual(1, self._render_with({"ts": -600}, lock_age=-172800)[0])
+        self.assertEqual(0, self._render_with({"ts": -600}, lock_age=-5)[0])
+
+
+class MicroFitTest(unittest.TestCase):
+    def test_micro_shortens_the_model_name_to_fit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            busy = _busy_payload(directory, tool_confirmation_pending=True)
+            for width in range(44, 62):
+                with self.subTest(width=width):
+                    line = statusline_engine.fit_layout("micro", {**busy, "terminal_width": width})
+                    self.assertLessEqual(statusline_engine.visible_width(line), width)
+                    self.assertIn("✋", line)
+                    self.assertIn("7D", line)
+        self.assertIn("Gemini 3.8 Flash ●●●", _render("micro", {"model": "Gemini 3.8 Flash (High)"})[1])
+        self.assertIn("Gemini 3.8…\x1b[0m \x1b[2m", statusline_engine.RENDERERS["micro"]({"model": "Gemini 3.8 Flash (High)"}, 1))
+        self.assertTrue(statusline_engine.RENDERERS["micro"]({"model": "Gemini 3.8 Flash (High)"}, 2).startswith("🤖 \x1b"))
+
+
+class PayloadDumpTest(unittest.TestCase):
+    def _main(self, payload, env):
+        with patch.dict(os.environ, env), patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), patch.object(
+            sys, "argv", ["statusline_engine.py", "--size", "micro", "--no-autoshrink"]
+        ), redirect_stdout(io.StringIO()) as output:
+            statusline_engine.main()
+        return output.getvalue()
+
+    def test_dump_is_opt_in_private_and_exact(self):
+        payload = {"model": {"display_name": "Gemini Flash"}, "email": "someone@example.invalid", "title": "한글"}
+        with tempfile.TemporaryDirectory() as directory:
+            env = {"XDG_CACHE_HOME": directory, "AGY_STATUSLINE_LIVE_QUOTA": "0"}
+            dump = Path(directory) / "agy-statusline" / "payload.json"
+            self._main(payload, {**env, "AGY_STATUSLINE_DUMP": "0"})
+            self.assertFalse(dump.exists())
+            self.assertIn("Gemini Flash", self._main(payload, {**env, "AGY_STATUSLINE_DUMP": "1"}))
+            self.assertEqual(payload, json.loads(dump.read_text()))
+            self.assertEqual(0o600, dump.stat().st_mode & 0o777)
+            self.assertEqual(["payload.json"], os.listdir(dump.parent))
+
+    def test_failed_dump_still_renders(self):
+        with tempfile.TemporaryDirectory() as directory:
+            blocker = Path(directory) / "file"
+            blocker.write_text("")
+            out = self._main({"model": "Gemini Flash"}, {
+                "XDG_CACHE_HOME": str(blocker), "AGY_STATUSLINE_LIVE_QUOTA": "0", "AGY_STATUSLINE_DUMP": "1",
+            })
+            self.assertIn("Gemini Flash", out)
+
+
 if __name__ == "__main__":
     unittest.main()

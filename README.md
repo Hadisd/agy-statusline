@@ -43,7 +43,7 @@ Restart `agy` afterward. Re-running swaps the previous install. Settings are bac
 | `medium` | 3 | Balanced layout with brand, state, path & quota |
 | `large` | 4 | Full detail: token numbers & quota bars |
 
-**Auto-shrinks** when the rendered lines are wider than the terminal. It first drops optional detail (the clock, then long paths and bar width, then reset times), then steps down large→medium→small→micro. The width is the `terminal_width` agy reports, or `/dev/tty` on versions that don't send it. Disable with `--no-autoshrink` / `AGY_STATUSLINE_NO_AUTOSHRINK=1`.
+**Auto-shrinks** when the rendered lines are wider than the terminal. It first drops optional detail (the clock, then long paths and bar width, then reset times), then steps down large→medium→small→micro, where it shortens the model name and finally shows only its icon. The width is the `terminal_width` agy reports, or `/dev/tty` on versions that don't send it. Disable with `--no-autoshrink` / `AGY_STATUSLINE_NO_AUTOSHRINK=1`.
 
 ## What it shows
 
@@ -91,6 +91,13 @@ No Nerd Font needed: every glyph is a standard emoji/Unicode block.
 ## Requirements
 
 `python3` 3.9+ (usually preinstalled) and `jq` (auto-installed by the installer if missing).
+
+## Debugging
+
+Start agy with `AGY_STATUSLINE_DUMP=1 agy` and the statusline saves the latest
+payload agy sent it to `~/.cache/agy-statusline/payload.json`. Only you can read
+the file, because the payload includes your email address and conversation
+title. Delete it when you're done.
 
 ## Development
 

@@ -302,6 +302,7 @@ def find_quota_buckets(data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
 # Cached quota is marked stale, then loses to whatever the session reports.
 _CACHE_STALE_AFTER = 120
 _CACHE_TRUSTED_FOR = 300
+_RETRY_DELAY = 60
 _USAGE_JSON_TIMEOUT = 15
 _USAGE_TEXT_TIMEOUT = 20
 # Must outlast a refresh that runs into both timeouts, or a second one starts
@@ -454,7 +455,7 @@ def refresh_quota() -> int:
         state = {"quota": quota, "ts": time.time()}
         result = 0
     except (OSError, ValueError, subprocess.SubprocessError):
-        state["retry_after"] = time.time() + 60
+        state["retry_after"] = time.time() + _RETRY_DELAY
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         temp = path.with_suffix(f".{os.getpid()}.tmp")
@@ -473,6 +474,10 @@ def apply_live_quota(data: Dict[str, Any]) -> None:
     state = _read_quota_cache()
     now = time.time()
     age = now - state.get("ts", 0)
+    if age < 0:
+        # Written "in the future": the clock has gone back since. Its real age
+        # is unknown, so treat it as too old rather than as fresh for days.
+        age = math.inf
     cached = state.get("quota")
     if isinstance(cached, dict) and cached:
         quota = _safe_dict(data.get("quota") or data.get("rate_limits"))
@@ -504,12 +509,13 @@ def apply_live_quota(data: Dict[str, Any]) -> None:
                 if key not in first and (has_argon or "argon" not in key.lower())
             },
         }
-    if age < 60 or now < state.get("retry_after", 0):
+    # A retry_after further off than one retry delay also means the clock went back.
+    if age < 60 or now < state.get("retry_after", 0) <= now + _RETRY_DELAY:
         return
     lock = _quota_cache_path().with_suffix(".lock")
     try:
         lock.parent.mkdir(parents=True, exist_ok=True)
-        if lock.exists() and now - lock.stat().st_mtime > _REFRESH_LOCK_EXPIRY:
+        if lock.exists() and abs(now - lock.stat().st_mtime) > _REFRESH_LOCK_EXPIRY:
             lock.unlink(missing_ok=True)
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(fd)
@@ -523,6 +529,23 @@ def apply_live_quota(data: Dict[str, Any]) -> None:
         )
     except OSError:
         lock.unlink(missing_ok=True)
+
+def save_payload(data: Dict[str, Any]) -> None:
+    """Keep the latest payload for debugging (AGY_STATUSLINE_DUMP=1). Readable
+    only by you: it includes your email address and conversation title."""
+    path = _quota_cache_path().with_name("payload.json")
+    temp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as file:
+            json.dump(data, file, indent=2, ensure_ascii=False)
+        temp.replace(path)
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 def read_stdin_json() -> Dict[str, Any]:
     if not sys.stdin.isatty():
@@ -591,7 +614,7 @@ def _format_model_name(data: Dict[str, Any], *, size: str) -> str:
     return name
 
 def _clip(text: str, max_len: int) -> str:
-    return text if len(text) <= max_len else text[:max_len - 1] + "…"
+    return text if len(text) <= max_len else text[:max_len - 1].rstrip() + "…"
 
 def format_dir_path(cwd: str, max_len: Optional[int] = None) -> str:
     home = os.path.expanduser("~")
@@ -979,9 +1002,12 @@ def render_large(data: Dict[str, Any], tight: int = 0) -> str:
 def render_micro(data: Dict[str, Any], tight: int = 0) -> str:
     """1-line, no-bars layout for very cramped panes (tmux/screen status
     bars, split panes): model name plus Ctx/5H/7D percentages only, and a ✋
-    while agy waits for an approval."""
-    model_name = _format_model_name(data, size="micro")
-    model_disp = f"{_model_icon(data)} {BOLD}{C_TEAL}{model_name}{RESET}"
+    while agy waits for an approval. `tight` 1 clips the model name and 2
+    leaves only its icon."""
+    model_name = "" if tight >= 2 else _format_model_name(data, size="micro")
+    if tight == 1:
+        model_name = _clip(model_name, 12)
+    model_disp = _model_icon(data) + (f" {BOLD}{C_TEAL}{model_name}{RESET}" if model_name else "")
     if data.get("tool_confirmation_pending") is True:
         model_disp += _format_agent_state(data, include_label=False)
     return _join([f" {_pipe()} ".join([
@@ -1005,7 +1031,7 @@ _FIT_ORDER = [
     ("large", 0), ("large", 1),
     ("medium", 0), ("medium", 1), ("medium", 2), ("medium", 3),
     ("small", 0), ("small", 1), ("small", 2), ("small", 3),
-    ("micro", 0),
+    ("micro", 0), ("micro", 1), ("micro", 2),
 ]
 
 def get_terminal_width(default: int = 200) -> int:
@@ -1046,7 +1072,8 @@ def fit_layout(size: str, data: Dict[str, Any]) -> str:
     """Render `size`, or the most detailed layout below it that fits, so lines
     don't wrap in a narrow pane. "terminal_width" in the payload is the real
     width agy reports; older versions don't send it, so the terminal is probed
-    instead. micro is the last resort and is used even if it doesn't fit.
+    instead. micro with only the model icon is the last resort, used even if
+    it doesn't fit.
     """
     width = data.get("terminal_width")
     if isinstance(width, bool) or not isinstance(width, int) or width <= 0:
@@ -1156,6 +1183,8 @@ def main():
 
     size = canonical_size(size)
     data = read_stdin_json()
+    if os.environ.get("AGY_STATUSLINE_DUMP") == "1":
+        save_payload(data)
     autoshrink = "--no-autoshrink" not in sys.argv and os.environ.get("AGY_STATUSLINE_NO_AUTOSHRINK") != "1"
 
     try:
