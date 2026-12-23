@@ -443,6 +443,20 @@ class AgentModeBadgeTest(unittest.TestCase):
             with self.subTest(mode=mode, size="large"):
                 self.assertIn(large, _render("large", payload)[1])
 
+    def test_recent_plan_file_does_not_imply_a_mode(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            statusline_engine.Path, "home", return_value=Path(directory)
+        ):
+            conversation = Path(directory) / ".gemini" / "antigravity-cli" / "brain" / "abc"
+            logs = conversation / ".system_generated" / "logs"
+            logs.mkdir(parents=True)
+            for folder in (conversation, logs.parent):
+                (folder / "my_plan.md").write_text("plan")
+            for transcript in ({}, {"transcript_path": str(logs / "transcript.jsonl")}):
+                with self.subTest(transcript=transcript):
+                    payload = {"conversation_id": "abc", **transcript}
+                    self.assertEqual(statusline_engine.resolve_execution_mode(payload), "")
+
 
 class ResetDayTest(unittest.TestCase):
     def test_no_weekday_without_a_pending_reset(self):

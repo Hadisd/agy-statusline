@@ -671,29 +671,6 @@ def resolve_execution_mode(data: Dict[str, Any]) -> str:
                     continue
                 return res
 
-    # Fallback: check active conversation brain directory for recent plan artifacts
-    conv_id = data.get("conversation_id") or data.get("session_id")
-    transcript_path = data.get("transcript_path", "")
-    
-    brain_dir = None
-    if transcript_path:
-        try:
-            brain_dir = Path(transcript_path).parent.parent
-        except Exception:
-            pass
-    elif conv_id:
-        brain_dir = Path.home() / ".gemini" / "antigravity-cli" / "brain" / str(conv_id)
-
-    if brain_dir and brain_dir.exists():
-        try:
-            plan_files = list(brain_dir.glob("*plan*.md"))
-            now = time.time()
-            for p in plan_files:
-                if (now - p.stat().st_mtime) < 1800:
-                    return "planning"
-        except Exception:
-            pass
-
     return ""
 
 def format_git_sync(counts: Dict[str, int]) -> str:
