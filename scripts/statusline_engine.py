@@ -201,11 +201,22 @@ def _pct_text(pct: float, digits: int = 0) -> str:
     scale = 10 ** digits
     return f"{math.floor(round(max(0.0, pct) * scale, 6)) / scale:.{digits}f}%"
 
+def _reset_at(bucket: Dict[str, Any]) -> float:
+    """Unix time of the bucket's reset, or 0 when agy gives none.
+
+    0 is also what agy sends for a limit you haven't used yet (1970-01-01).
+    """
+    try:
+        return datetime.fromisoformat(bucket["reset_time"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, AttributeError, ValueError, OverflowError, OSError):
+        return 0.0
+
 def _quota_used(bucket: Dict[str, Any]) -> Optional[float]:
     """Used percentage, or None when agy doesn't say.
 
     Since 1.5.28 agy omits the remaining fields when a bucket's balance is
-    unknown, so a missing value must not be read as "nothing used".
+    unknown, so a missing value must not be read as "nothing used". Usage from
+    before a reset that has passed since doesn't count anymore either.
     """
     if not bucket or bucket.get("disabled"):
         return None
@@ -216,7 +227,8 @@ def _quota_used(bucket: Dict[str, Any]) -> Optional[float]:
     ):
         value = _num(bucket.get(key), None)
         if value is not None:
-            return round(to_used(value), 6)
+            used = round(to_used(value), 6)
+            return None if used > 0 and 0 < _reset_at(bucket) <= time.time() else used
     return None
 
 def _quota_text(bucket: Dict[str, Any]) -> str:
@@ -1070,14 +1082,15 @@ def fit_layout(size: str, data: Dict[str, Any]) -> str:
             break
     return rendered
 
-# Quota block copied verbatim from an agy 1.1.25 statusline payload, so the
-# selftest exercises the real key spelling and the real value encoding
-# (remaining_fraction, not used_percentage) rather than an invented shape.
+# Quota block from an agy 1.1.25 statusline payload, so the selftest exercises
+# the real key spelling and the real value encoding (remaining_fraction, not
+# used_percentage) rather than an invented shape. Only the year is changed:
+# usage whose reset has passed isn't shown.
 _LIVE_QUOTA = {
-    "3p-5h": {"remaining_fraction": 1, "reset_time": "2026-09-04T04:13:30Z", "reset_in_seconds": 13639},
-    "3p-weekly": {"remaining_fraction": 1, "reset_time": "2026-09-10T23:13:30Z", "reset_in_seconds": 600439},
-    "gemini-5h": {"remaining_fraction": 0.9045697, "reset_time": "2026-09-04T03:45:44Z", "reset_in_seconds": 11973},
-    "gemini-weekly": {"remaining_fraction": 0.9840949, "reset_time": "2026-09-10T22:45:44Z", "reset_in_seconds": 598773},
+    "3p-5h": {"remaining_fraction": 1, "reset_time": "2099-09-04T04:13:30Z", "reset_in_seconds": 13639},
+    "3p-weekly": {"remaining_fraction": 1, "reset_time": "2099-09-10T23:13:30Z", "reset_in_seconds": 600439},
+    "gemini-5h": {"remaining_fraction": 0.9045697, "reset_time": "2099-09-04T03:45:44Z", "reset_in_seconds": 11973},
+    "gemini-weekly": {"remaining_fraction": 0.9840949, "reset_time": "2099-09-10T22:45:44Z", "reset_in_seconds": 598773},
 }
 
 def _test_bucket_scoping() -> bool:

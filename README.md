@@ -81,7 +81,8 @@ keep sending stale quota values. This uses the CLI's
 existing login and built-in quota command. The prompt draws immediately while
 the refresh runs. Cached values older than two minutes show `⌛`, and after five minutes the
 session's own values take over. An unavailable quota displays `N/A`, rather than
-a false zero. `agy` must be on `PATH`.
+a false zero, and so does a limit that has reset until its new number arrives.
+`agy` must be on `PATH`.
 
 Set `AGY_STATUSLINE_LIVE_QUOTA=0` to use only the session's input. To refresh the
 cache immediately, run `python3 scripts/statusline_engine.py --refresh-quota`.

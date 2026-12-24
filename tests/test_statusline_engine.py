@@ -198,10 +198,10 @@ class QuotaRefreshTest(unittest.TestCase):
             root = Path(directory)
             agy = root / "agy"
             usage = (
-                "Gemini Models\tWeekly Limit Remaining\t97%\t2026-10-22T23:46:51Z\n"
-                "Gemini Models\tFive Hour Limit Remaining\t89%\t2026-10-16T04:46:51Z\n"
-                "Claude and GPT models\tWeekly Limit Remaining\t100%\t2026-10-23T04:10:35Z\n"
-                "Gemini 4 Argon\tGemini 4 Argon Weekly Limit\t69%\t2026-10-23T03:24:21Z\n"
+                "Gemini Models\tWeekly Limit Remaining\t97%\t2099-10-22T23:46:51Z\n"
+                "Gemini Models\tFive Hour Limit Remaining\t89%\t2099-10-16T04:46:51Z\n"
+                "Claude and GPT models\tWeekly Limit Remaining\t100%\t2099-10-23T04:10:35Z\n"
+                "Gemini 4 Argon\tGemini 4 Argon Weekly Limit\t69%\t2099-10-23T03:24:21Z\n"
             )
             agy.write_text(
                 f"#!{sys.executable}\nimport sys\n"
@@ -741,6 +741,29 @@ class UnknownQuotaTest(unittest.TestCase):
                     self.assertNotIn("(", five_hour)
 
 
+class ExpiredQuotaTest(unittest.TestCase):
+    def test_usage_from_before_a_reset_is_na(self):
+        def at(offset):
+            return datetime.fromtimestamp(time.time() + offset, timezone.utc).isoformat()
+
+        for reset, remaining, expected in (
+            (at(-60), 0.02, "N/A"), (at(-2 * 86400), 0.4, "N/A"), (at(60), 0.02, "98%"),
+            # Nothing used before the reset, so probably nothing after it either.
+            (at(-60), 1.0, "0%"),
+            # Go's and Unix's empty times don't say when the limit resets.
+            ("1970-01-01T00:00:00Z", 0.4, "60%"), ("0001-01-01T00:00:00Z", 0.4, "60%"), (None, 0.4, "60%"),
+        ):
+            bucket = {"remaining_fraction": remaining, "reset_time": reset}
+            payload = {"model": "Gemini Flash", "quota": {"gemini-5h": bucket, "gemini-weekly": bucket}}
+            for size in statusline_engine.RENDERERS:
+                with self.subTest(reset=reset, remaining=remaining, size=size):
+                    plain = _render(size, payload)[1]
+                    for label in ("5H", "7D"):
+                        shown = re.search(label + r"[^│\n]*", plain).group()
+                        self.assertIn(expected, shown)
+                        self.assertEqual(expected == "98%", "⚠️" in shown)
+
+
 class PercentageRoundingTest(unittest.TestCase):
     def test_percentages_round_down_without_float_error(self):
         for used in range(101):
@@ -793,6 +816,13 @@ class CacheAgeTest(unittest.TestCase):
                 self.assertEqual(("95% ⌛", "95% ⌛"), self._apply(200, cached, session))
                 # The session doesn't know its 5H balance, so the cache still fills it in.
                 self.assertEqual(("10%", "95% ⌛"), self._apply(172800, cached, session))
+
+    def test_saved_usage_is_dropped_once_its_limit_has_reset(self):
+        passed = datetime.fromtimestamp(time.time() - 40, timezone.utc).isoformat()
+        cached = {key: {"remaining_fraction": 0.02, "reset_time": passed} for key in ("gemini-weekly", "gemini-5h")}
+        for age in (50, 200, 172800):
+            with self.subTest(age=age):
+                self.assertEqual(("N/A", "N/A"), self._apply(age, cached, {}))
 
     def test_old_argon_bucket_does_not_outlive_a_merged_session(self):
         weekly, _ = self._apply(
