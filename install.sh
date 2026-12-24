@@ -341,7 +341,9 @@ chmod +x "$DEST" "$ENGINE_DEST"
 COMMAND="bash $(shell_quote "$DEST")"
 NEW_SETTINGS="$TMP_DIR/settings.json"
 if [ -s "$SETTINGS" ]; then
-  jq --arg cmd "$COMMAND" '.statusLine = {type: "command", command: $cmd}' "$SETTINGS" > "$NEW_SETTINGS"
+  # Keep options such as padding, but turn a disabled statusline back on.
+  jq --arg cmd "$COMMAND" \
+    '.statusLine |= ((objects // {}) + {type: "command", command: $cmd} | del(.enabled))' "$SETTINGS" > "$NEW_SETTINGS"
   if ! cmp -s "$NEW_SETTINGS" "$SETTINGS"; then
     BACKUP="$SETTINGS.backup-$(date +%Y%m%d-%H%M%S)"
     cp -p "$SETTINGS" "$BACKUP"

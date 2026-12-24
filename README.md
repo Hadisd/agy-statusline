@@ -28,7 +28,7 @@ bash install.sh                       # choose size, theme, and effort style
 bash install.sh medium dracula bars   # or specify all three directly
 ```
 
-Restart `agy` afterward. Re-running swaps the previous install. Settings are backed up whenever they change; the installer keeps the oldest backup and the newest five.
+Restart `agy` afterward. Re-running swaps the previous install and keeps your other `statusLine` options, such as `padding`. Settings are backed up whenever they change; the installer keeps the oldest backup and the newest five.
 
 **Themes:** `mocha` (default), `tokyo-night`, `nord`, `dracula`, `gruvbox`. They recolor everything, including the quota gradient bars.
 

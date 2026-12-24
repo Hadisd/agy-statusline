@@ -122,6 +122,21 @@ class InstallEffortStyleTest(unittest.TestCase):
             )
             self.assertIn("Gemini Flash", result.stdout)
 
+    def test_other_statusline_options_survive_and_a_disabled_line_comes_back(self):
+        options = {"padding": 2, "stack_with_default": True}
+        for before, kept in (
+            ({"type": "command", "command": "old", "enabled": False, **options}, options),
+            (None, {}), ("not an object", {}),
+        ):
+            with self.subTest(before=before), tempfile.TemporaryDirectory() as directory:
+                settings = Path(directory) / "settings.json"
+                settings.write_text(json.dumps({"statusLine": before}))
+                self.assertEqual(0, self._install(directory).returncode)
+                self.assertEqual(
+                    {"type": "command", "command": f"bash {directory}/statusline.sh", **kept},
+                    json.loads(settings.read_text())["statusLine"],
+                )
+
     def test_backups_are_pruned_to_the_oldest_and_newest(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory)
