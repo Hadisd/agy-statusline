@@ -301,7 +301,6 @@ class AgentStateRenderingTest(unittest.TestCase):
         for state, expected_glyph, expected_color in (
             ("working", "✨", statusline_engine.C_CYAN),
             ("tool_use", "🔧", statusline_engine.C_PEACH),
-            ("thinking", "🤔", statusline_engine.C_PINK),
             ("reviewing", "👀", statusline_engine.C_LAVENDER),
             ("initializing", "⏳", statusline_engine.C_YELLOW),
             ("authenticating", "🔑", statusline_engine.C_YELLOW),
@@ -316,7 +315,6 @@ class AgentStateRenderingTest(unittest.TestCase):
                 self.assertIn(f"{expected_color}{expected_glyph}{statusline_engine.RESET}", raw)
                 self.assertIn(f"Gemini 4 Hydrogen ●●● {expected_glyph} │", plain)
                 self.assertNotIn("working", plain.lower())
-                self.assertNotIn("thinking", plain.lower())
                 self.assertNotIn("reviewing", plain.lower())
                 self.assertNotIn("init", plain.lower())
                 self.assertNotIn("auth", plain.lower())
@@ -326,7 +324,6 @@ class AgentStateRenderingTest(unittest.TestCase):
         for state, expected_text in (
             ("working", "✨ State: WORKING"),
             ("tool_use", "🔧 State: WORKING"),
-            ("thinking", "🤔 State: THINKING"),
             ("reviewing", "👀 State: REVIEWING"),
             ("initializing", "⏳ State: INIT"),
             ("authenticating", "🔑 State: AUTH"),
@@ -420,6 +417,11 @@ class AgentModeBadgeTest(unittest.TestCase):
                         self.assertNotIn("🎯", plain)
             with self.subTest(mode=mode, size="large"):
                 self.assertIn(large, _render("large", payload)[1])
+
+    def test_other_fields_do_not_name_the_mode(self):
+        for field in ("mode", "output_style", "execution_mode"):
+            with self.subTest(field=field):
+                self.assertEqual("", statusline_engine.resolve_execution_mode({field: "concise"}))
 
     def test_recent_plan_file_does_not_imply_a_mode(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(
@@ -928,6 +930,15 @@ class MalformedPayloadTest(unittest.TestCase):
             for size in statusline_engine.RENDERERS:
                 with self.subTest(fields=fields, size=size):
                     self.assertIn("Gemini Flash", _render(size, {"model": "Gemini Flash", **fields})[1])
+
+
+class MissingModelTest(unittest.TestCase):
+    def test_no_model_name_is_made_up(self):
+        for payload in ({}, {"model": None}, {"model": ""}, {"model": {"id": "", "display_name": ""}}):
+            for size in statusline_engine.RENDERERS:
+                with self.subTest(payload=payload, size=size), patch.dict(os.environ, {"AGY_MODEL": "Made Up"}):
+                    plain = _render(size, dict(payload))[1]
+                    self.assertIn("unknown", plain.split("│")[0])
 
 
 class ClockJumpTest(unittest.TestCase):

@@ -264,16 +264,10 @@ def find_quota_buckets(data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
     saved one wins (see apply_live_quota).
     """
     sources = [
-        source for source in (data.get("quota") or data.get("rate_limits"), data.get("_saved_quota"))
+        source for source in (data.get("quota"), data.get("_saved_quota"))
         if source and isinstance(source, dict)
     ]
-
-    model_obj = data.get("model")
-    model_name = ""
-    if isinstance(model_obj, dict):
-        model_name = f"{model_obj.get('display_name') or ''} {model_obj.get('id') or ''}".lower()
-    elif isinstance(model_obj, str):
-        model_name = model_obj.lower()
+    model_name = _model_text(data)
 
     # Pro's Argon bucket is weekly only when present; once merged into Gemini
     # Models (or on Ultra), Argon uses the shared Gemini buckets. An outdated
@@ -535,13 +529,18 @@ def _safe_dict(v: Any) -> Dict[str, Any]:
     """
     return v if isinstance(v, dict) else {}
 
+def _model_text(data: Dict[str, Any]) -> str:
+    """The model's name and id in lower case, to look for keywords in."""
+    model = data.get("model")
+    if isinstance(model, dict):
+        model = f"{model.get('display_name') or ''} {model.get('id') or ''}"
+    return model.lower() if isinstance(model, str) else ""
+
 def get_model_name(data: Dict[str, Any]) -> str:
-    model_obj = data.get("model")
-    model_name = os.environ.get("AGY_MODEL", "Gemini 3.6 Flash (High)")
-    if isinstance(model_obj, dict):
-        model_name = model_obj.get("display_name") or model_obj.get("id") or model_name
-    elif isinstance(model_obj, str) and model_obj.strip():
-        model_name = model_obj
+    model = data.get("model")
+    if isinstance(model, dict):
+        model = model.get("display_name") or model.get("id")
+    model_name = model if isinstance(model, str) and model.strip() else "unknown"
     effort_labels = {
         "dots": {"low": "●○○", "medium": "●●○", "high": "●●●", "xhigh": "●●●+", "max": "●●●⚡"},
         "bars": {"low": "▰▱▱", "medium": "▰▰▱", "high": "▰▰▰", "xhigh": "▰▰▰+", "max": "▰▰▰⚡"},
@@ -555,14 +554,7 @@ def get_model_name(data: Dict[str, Any]) -> str:
     return model_name
 
 def _is_orchestrator(data: Dict[str, Any]) -> bool:
-    model_obj = data.get("model")
-    if isinstance(model_obj, dict):
-        text = f"{model_obj.get('display_name') or ''} {model_obj.get('id') or ''}"
-    elif isinstance(model_obj, str):
-        text = model_obj
-    else:
-        text = os.environ.get("AGY_MODEL", "")
-    return "orchestrator" in text.lower()
+    return "orchestrator" in _model_text(data)
 
 def _model_icon(data: Dict[str, Any]) -> str:
     return "🎼" if _is_orchestrator(data) else "🤖"
@@ -595,51 +587,9 @@ def format_dir_path(cwd: str, max_len: Optional[int] = None) -> str:
     return dir_path
 
 def resolve_execution_mode(data: Dict[str, Any]) -> str:
-    """Resolves the active permission/cycle mode (plan, accept-edits, bypass, default).
-
-    Antigravity CLI exposes this as top-level "cycle_mode" (confirmed via
-    manager.go SetCycleMode / statusline_debug capture: values seen are
-    "auto" (the default Agent Mode since agy 1.5.7), "plan", "accept-edits",
-    and "" for the older Default mode). "execution_mode" is a
-    separate, unrelated field (reasoning speed: planning/fast) and is only
-    used as a last-resort fallback below for older CLI versions.
-    """
-    cycle_mode = data.get("cycle_mode")
-    if isinstance(cycle_mode, str) and cycle_mode.strip():
-        return cycle_mode.strip().lower()
-
-    model_obj = data.get("model")
-    model_name = ""
-    if isinstance(model_obj, dict):
-        model_name = (model_obj.get("display_name") or model_obj.get("id") or "").lower()
-    elif isinstance(model_obj, str):
-        model_name = model_obj.lower()
-
-    keys_to_check = [
-        "prompt_mode", "mode", "current_mode",
-        "agent_mode", "planner_mode", "output_style", "execution_mode"
-    ]
-    # "planning"/"fast" are confirmed execution_mode (reasoning-speed) values,
-    # not permission-mode values — never let them surface as if they were
-    # the cycle/permission mode, even via this last-resort fallback.
-    reasoning_speed_values = {"planning", "fast"}
-    for k in keys_to_check:
-        val = data.get(k)
-        if isinstance(val, dict):
-            val = val.get("name") or val.get("id") or val.get("mode")
-        if val and isinstance(val, str) and val.strip():
-            res = val.strip().lower()
-            # Ignore defaults, model names, and model keywords
-            if res not in ["default", "normal", "standard", "none"]:
-                if k == "execution_mode" and res in reasoning_speed_values:
-                    continue
-                if model_name and res in model_name:
-                    continue
-                if any(kw in res for kw in ["gemini", "claude", "gpt", "flash", "pro"]):
-                    continue
-                return res
-
-    return ""
+    """agy's permission mode in lower case; "" is request review."""
+    mode = data.get("cycle_mode")
+    return mode.strip().lower() if isinstance(mode, str) else ""
 
 def format_git_sync(counts: Dict[str, int]) -> str:
     return "".join(f" {C_CYAN}{arrow}{counts[key]}{RESET}" for key, arrow in (("ahead", "↑"), ("behind", "↓")) if counts.get(key))
@@ -674,15 +624,13 @@ def _run_git(cwd: str, *args: str, timeout: float) -> "subprocess.CompletedProce
         capture_output=True, text=True, check=False, timeout=timeout, env=GIT_ENV,
     )
 
-def get_git_status(cwd: str, vcs_payload: Any = None) -> Tuple[str, Dict[str, int], str]:
+def get_git_status(cwd: str) -> Tuple[str, Dict[str, int], str]:
     """Returns (branch, counts, mod_disp); branch is "" outside a repo.
 
     mod_disp is the dirty/clean indicator (📝 symbols or ✅), separate so
     callers can place it at the end of the line. It is "" when git needs too
     long to tell.
     """
-    vcs = _safe_dict(vcs_payload)
-    branch = str(vcs.get("branch") or "")
     try:
         # Single git call with timeout: this runs on every prompt render, so
         # avoiding extra git invocations keeps redraws fast and non-blocking.
@@ -703,8 +651,7 @@ def get_git_status(cwd: str, vcs_payload: Any = None) -> Tuple[str, Dict[str, in
         # space off the first line and misclassifies it as staged.
         status_lines = [l for l in status_raw.splitlines() if l.strip()]
         header = status_lines.pop(0) if status_lines and status_lines[0].startswith("## ") else ""
-        if not branch:
-            branch = _parse_git_branch(header)
+        branch = _parse_git_branch(header)
         ahead = re.search(r"\bahead (\d+)", header)
         behind = re.search(r"\bbehind (\d+)", header)
 
@@ -741,12 +688,9 @@ def get_git_status(cwd: str, vcs_payload: Any = None) -> Tuple[str, Dict[str, in
 
         return branch, counts, mod_disp
     except Exception:
-        if branch:
-            return branch, dict(_NO_GIT_COUNTS), f"{C_YELLOW}📝{RESET}" if vcs.get("dirty") else f"{C_GREEN}✅{RESET}"
         return "", dict(_NO_GIT_COUNTS), ""
 
 _AGENT_STATES = {
-    "thinking": ("🤔", "thinking"),
     "working": ("✨", "working"),
     "tool_use": ("🔧", "working"),
     "reviewing": ("👀", "reviewing"),
@@ -766,7 +710,6 @@ def _agent_state_info(data: Dict[str, Any]) -> Optional[Tuple[str, str, str]]:
         return None
     glyph, label = entry
     colors = {
-        "thinking": C_PINK,
         "working": C_CYAN,
         "tool_use": C_PEACH,
         "reviewing": C_LAVENDER,
@@ -849,7 +792,7 @@ def _workspace(data: Dict[str, Any]) -> Tuple[str, Tuple[str, Dict[str, int], st
         # agy sends these states while it still asks whether you trust the
         # folder, and git runs commands named in a repo's own settings.
         untrusted = data.get("agent_state") in ("authenticating", "initializing")
-        git = ("", dict(_NO_GIT_COUNTS), "") if untrusted else get_git_status(cwd, data.get("vcs"))
+        git = ("", dict(_NO_GIT_COUNTS), "") if untrusted else get_git_status(cwd)
         data["_workspace"] = (cwd, git)
     return data["_workspace"]
 
@@ -1097,7 +1040,7 @@ def selftest() -> bool:
             "quota": _LIVE_QUOTA,
             "banked_resets": {"total_remaining": 2, "claimable_count": 1, "soonest_expire_time": "2026-12-10T00:00:00Z"},
         },
-        {"model": "bare-string-model", "agent_state": "thinking", "tool_confirmation_pending": True},
+        {"model": "bare-string-model", "agent_state": "tool_use", "tool_confirmation_pending": True},
         {
             "model": None, "agent_state": None, "vcs": "git", "artifact_count": None, "task_count": None,
             "context_window": {"used_percentage": None, "total_input_tokens": None, "context_window_size": None},
@@ -1131,7 +1074,7 @@ def main():
         if idx + 1 < len(sys.argv):
             size = sys.argv[idx + 1].lower()
 
-    theme = os.environ.get("AGY_STATUSLINE_THEME", DEFAULT_THEME)
+    theme = DEFAULT_THEME
     if "--theme" in sys.argv:
         idx = sys.argv.index("--theme")
         if idx + 1 < len(sys.argv):
