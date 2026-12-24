@@ -3,4 +3,4 @@
 # Antigravity CLI Awesome Statusline - SMALL (2-Line)
 # ============================================================================
 DIR="$(cd "$(dirname "$0")" && pwd)"
-exec python3 "$DIR/statusline_engine.py" --size small "$@"
+exec python3 -I "$DIR/statusline_engine.py" --size small "$@"

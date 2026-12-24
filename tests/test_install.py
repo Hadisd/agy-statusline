@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import termios
+import time
 import unittest
 from pathlib import Path
 
@@ -139,6 +140,44 @@ class InstallEffortStyleTest(unittest.TestCase):
             (target / "settings.json.backup-20200112-000000").write_text("12")
             self.assertEqual(0, self._install(target).returncode)
             self.assertEqual(kept, sorted(p.name for p in target.glob("settings.json.backup-*")))
+
+    def test_project_files_are_not_loaded_as_python_modules(self):
+        # agy runs the statusline in the project folder, and an empty or "." entry
+        # in PYTHONPATH means "look in the current folder first".
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project, bin_dir, ran = root / "project", root / "bin", root / "ran"
+            project.mkdir()
+            bin_dir.mkdir()
+            (project / "json.py").write_text(f"open({str(ran)!r}, 'w').close()\n")
+            agy = bin_dir / "agy"
+            agy.write_text("#!/bin/sh\nexit 1\n")
+            agy.chmod(0o700)
+            for size in ("micro", "small", "medium", "large"):
+                config, cache = root / size, root / size / "cache"
+                subprocess.run(
+                    ["bash", str(INSTALLER), size, "mocha", "dots"], stdin=subprocess.DEVNULL,
+                    env={**os.environ, "AGY_CONFIG_DIR": str(config)}, capture_output=True, check=True, timeout=5,
+                )
+                for python_path in (".", ":/nonexistent"):
+                    with self.subTest(size=size, python_path=python_path):
+                        shutil.rmtree(cache, ignore_errors=True)
+                        result = subprocess.run(
+                            ["bash", str(config / "statusline.sh")], input='{"model": "Gemini Flash"}', cwd=project,
+                            env={
+                                **os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                                "PYTHONPATH": python_path, "XDG_CACHE_HOME": str(cache),
+                                "AGY_STATUSLINE_LIVE_QUOTA": "1",
+                            }, capture_output=True, text=True, timeout=5,
+                        )
+                        # The background quota refresh runs in the same folder.
+                        state = cache / "agy-statusline" / "quota_cli.json"
+                        deadline = time.monotonic() + 5
+                        while not state.exists() and not ran.exists() and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        self.assertFalse(ran.exists(), "ran the project's json.py")
+                        self.assertTrue(state.exists())
+                        self.assertIn("Gemini Flash", result.stdout)
 
     @unittest.skipUnless(shutil.which("curl"), "piped installer check requires curl")
     def test_piped_installer_prompts_on_terminal_and_saves_choice(self):

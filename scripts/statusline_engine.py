@@ -523,7 +523,8 @@ def apply_live_quota(data: Dict[str, Any]) -> None:
         return
     try:
         subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "--refresh-quota"],
+            # -I, as in the wrappers: don't load modules from the project folder.
+            [sys.executable, "-I", str(Path(__file__).resolve()), "--refresh-quota"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, start_new_session=True,
         )
