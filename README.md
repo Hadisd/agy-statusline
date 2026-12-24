@@ -73,7 +73,7 @@ corresponds to 31% used in the statusline. Percentages round down, so `100%`
 means the limit is fully used. When `/usage` reports a separate
 Argon weekly bucket on Pro plans it is selected automatically; otherwise Argon
 and Orchestrator models share the Gemini buckets, and any missing 5H limit
-displays `N/A`.
+displays `N/A`. So do both limits when you use a custom model, which has none.
 
 The statusline runs `agy usage --json` (or `agy -p /usage` on versions before
 1.5.22) in the background every 60 seconds because the interactive session can

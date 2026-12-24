@@ -741,6 +741,17 @@ class UnknownQuotaTest(unittest.TestCase):
                     self.assertNotIn("(", five_hour)
 
 
+class CustomModelQuotaTest(unittest.TestCase):
+    def test_model_outside_every_quota_group_is_na(self):
+        quota = {key: {"remaining_fraction": 0.4} for key in ("gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly")}
+        for model in ("Gemma 4 31B", "Llama 5", "my-custom-model", None):
+            for size in statusline_engine.RENDERERS:
+                with self.subTest(model=model, size=size):
+                    plain = _render(size, {"model": model, "quota": quota})[1]
+                    self.assertEqual(2, plain.count("N/A"))
+                    self.assertNotIn("60%", plain)
+
+
 class ExpiredQuotaTest(unittest.TestCase):
     def test_usage_from_before_a_reset_is_na(self):
         def at(offset):

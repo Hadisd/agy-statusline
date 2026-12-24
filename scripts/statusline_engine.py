@@ -266,8 +266,9 @@ def find_quota_buckets(data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
     bucket (confirmed via `/usage`, which shows separate "GEMINI MODELS" and
     "CLAUDE AND GPT MODELS" groups, each with its own Weekly and Five Hour
     limit). Exact JSON key spelling for these buckets isn't documented, so
-    they're matched by keyword instead of a fixed key name, and scoped to
-    whichever group the active model belongs to when more than one matches.
+    they're matched by keyword instead of a fixed key name, and scoped to the
+    group the active model belongs to. A model outside every group, such as a
+    custom one, gets no bucket.
     """
     quota = data.get("quota") or data.get("rate_limits") or {}
     if not isinstance(quota, dict):
@@ -296,16 +297,12 @@ def find_quota_buckets(data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
             (k, v) for k, v in quota.items()
             if isinstance(v, dict) and any(kw in k.lower().replace("_", "-") for kw in keywords)
         ]
-        if not matches:
-            return {}
         for hint in group_hints:
             for k, v in matches:
                 name = k.lower()
                 if hint in name and not (hint == "gemini" and "argon" in name):
                     return v
-        if group_hints:
-            return {}
-        return matches[0][1]
+        return {}
 
     weekly = pick(["week", "7d"])
     five_hour = pick(["five-hour", "fivehour", "5h", "5-hour"])
