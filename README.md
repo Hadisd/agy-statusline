@@ -43,11 +43,11 @@ Restart `agy` afterward. Re-running swaps the previous install and keeps your ot
 | `medium` | 3 | Balanced layout with brand, state, path & quota |
 | `large` | 4 | Full detail: token numbers & quota bars |
 
-**Auto-shrinks** when the rendered lines are wider than the terminal. It first drops optional detail (the clock, then long paths and bar width, then reset times), then steps down large→medium→small→micro, where it shortens the model name and finally shows only its icon. The width is the `terminal_width` agy reports, or `/dev/tty` on versions that don't send it. Disable with `--no-autoshrink` / `AGY_STATUSLINE_NO_AUTOSHRINK=1`.
+**Auto-shrinks** when the rendered lines are wider than the terminal. It first drops optional detail (long paths and bar width, then reset times), then steps down large→medium→small→micro, where it shortens the model name and finally shows only its icon. The width is the `terminal_width` agy reports, or `/dev/tty` on versions that don't send it. Disable with `--no-autoshrink` / `AGY_STATUSLINE_NO_AUTOSHRINK=1`.
 
 ## What it shows
 
-✋ a tool call waiting for your approval, including one from a subagent · 🤖 model (`🎼` for Orchestrator, compact in `micro`/`small`/`medium`, e.g., `🎼 Orchestrator · Neon`) · 🎯 permission mode (plan/accept-edits; agy's default Auto mode is named only in `large`) · 📂 path · 🌿 git branch + dirty status · 📄/⚙️ artifact & task counts · 🧠 context window · 5H/7D quota bars (scoped to the active model's group) · ⚠️ once any of those crosses 90% · 🎫 banked quota resets you hold (not in `micro`; green once one can be used now).
+✋ a tool call waiting for your approval, including one from a subagent · 🤖 model (`🎼` for Orchestrator, compact in `micro`/`small`/`medium`, e.g., `🎼 Orchestrator · Neon`) · 🎯 permission mode (plan/accept-edits; agy's default Auto mode is named only in `large`) · 📂 path · 🌿 git branch + dirty status · 📄/⚙️ artifact & task counts · 🧠 context window · 5H/7D quota bars with the time or day they reset (scoped to the active model's group) · ⚠️ once any of those crosses 90% · 🎫 banked quota resets you hold (not in `micro`; green once one can be used now).
 
 Choose an effort style during installation:
 

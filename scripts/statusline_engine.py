@@ -158,34 +158,6 @@ def generate_bar(pct: float, width: int = 10, bar_type: str = "ctx") -> str:
     bar += "".join(f"\033[38;2;{end_r};{end_g};{end_b}m░" for _ in range(width - filled))
     return f"{bar}{RESET}"
 
-def format_time_remaining(seconds: Optional[int]) -> str:
-    if seconds is None or seconds <= 0:
-        return ""
-    hours = seconds // 3600
-    minutes = (seconds % 3600) // 60
-    if hours > 0:
-        return f"{hours}h{minutes}m"
-    return f"{minutes}m"
-
-def format_reset_day(reset_iso_or_seconds: Any) -> str:
-    """Local weekday of the next reset, or "" when none is pending.
-
-    agy's /usage gives a quota group you haven't used yet a reset time of the
-    Unix epoch (1970-01-01T00:00:00Z). That, like any past or unparseable
-    value, means no reset is pending, so it must not render as a weekday.
-    """
-    now = time.time()
-    try:
-        if isinstance(reset_iso_or_seconds, str):
-            when = datetime.fromisoformat(reset_iso_or_seconds.replace("Z", "+00:00")).timestamp()
-        elif isinstance(reset_iso_or_seconds, (int, float)) and not isinstance(reset_iso_or_seconds, bool):
-            when = now + reset_iso_or_seconds
-        else:
-            return ""
-        return time.strftime("%a", time.localtime(when)) if when > now else ""
-    except (ValueError, OverflowError, OSError):
-        return ""
-
 def _num(value: Any, default: Any = 0) -> Any:
     """`value` if it is a finite number, else `default` (null, string, bool...)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -210,6 +182,14 @@ def _reset_at(bucket: Dict[str, Any]) -> float:
         return datetime.fromisoformat(bucket["reset_time"].replace("Z", "+00:00")).timestamp()
     except (KeyError, AttributeError, ValueError, OverflowError, OSError):
         return 0.0
+
+def _reset_text(bucket: Dict[str, Any], style: str) -> str:
+    """Local time of the bucket's next reset, or "" when none is pending.
+
+    A countdown would be wrong most of the time: agy doesn't redraw while idle.
+    """
+    when = _reset_at(bucket)
+    return time.strftime(style, time.localtime(when)) if when > time.time() else ""
 
 def _quota_used(bucket: Dict[str, Any]) -> Optional[float]:
     """Used percentage, or None when agy doesn't say.
@@ -353,17 +333,6 @@ def _usage_window(label: str) -> str:
         return "5h"
     return ""
 
-def _attach_reset_time(bucket: Dict[str, Any], reset_str: Any) -> None:
-    if not isinstance(reset_str, str) or not reset_str.strip():
-        return
-    clean = reset_str.strip()
-    try:
-        reset = datetime.fromisoformat(clean.replace("Z", "+00:00"))
-        bucket["reset_time"] = clean
-        bucket["reset_in_seconds"] = max(0, int(reset.timestamp() - time.time()))
-    except (ValueError, OverflowError, OSError):
-        pass
-
 def parse_usage_quota(output: str) -> Dict[str, Any]:
     """Normalize the TSV returned by `agy -p /usage`, without model calls."""
     quota = {}
@@ -389,7 +358,7 @@ def parse_usage_quota(output: str) -> Dict[str, Any]:
             continue
         bucket: Dict[str, Any] = {"remaining_fraction": remaining}
         if len(fields) > 3:
-            _attach_reset_time(bucket, fields[3])
+            bucket["reset_time"] = fields[3].strip()
         quota[f"{family}-{window}"] = bucket
     return quota
 
@@ -428,7 +397,8 @@ def parse_usage_json(output: str) -> Dict[str, Any]:
                 if isinstance(remaining, bool) or not isinstance(remaining, (int, float)) or not 0 <= remaining <= 1:
                     continue
                 bucket: Dict[str, Any] = {"remaining_fraction": float(remaining)}
-                _attach_reset_time(bucket, raw.get("reset_time"))
+                if raw.get("reset_time"):
+                    bucket["reset_time"] = raw["reset_time"]
                 quota[key] = bucket
     if quota:
         return quota
@@ -495,13 +465,6 @@ def apply_live_quota(data: Dict[str, Any]) -> None:
             if not isinstance(bucket, dict):
                 continue
             live[key] = {**bucket, "_stale": age > _CACHE_STALE_AFTER}
-            reset_time = bucket.get("reset_time")
-            if isinstance(reset_time, str):
-                try:
-                    reset = datetime.fromisoformat(reset_time.replace("Z", "+00:00"))
-                    live[key]["reset_in_seconds"] = max(0, int(reset.timestamp() - now))
-                except (ValueError, OverflowError, OSError):
-                    pass
         # The preferred source goes first because bucket selection uses order.
         # That is the cache, until refreshes have failed for so long that the
         # session's own values are the better guess; it then only fills gaps.
@@ -819,14 +782,12 @@ def _format_agent_state(data: Dict[str, Any], *, include_label: bool) -> str:
     return f" {color}{glyph}{suffix}{RESET}"
 
 # Layouts return their lines as one string. `tight` trades detail for width:
-# 1 drops the clock and shortens long paths, 2 also halves the bars, clips the
-# path and branch further and shortens count labels, 3 also drops the quota reset times.
+# 1 shortens long paths and hides an empty artifact count, 2 also halves the
+# bars, clips the path and branch further and shortens count labels, 3 also
+# drops the quota reset times.
 
 def _join(lines: List[str]) -> str:
     return "\n".join(f"{line}{CLR}" for line in lines)
-
-def _clock(tight: int) -> str:
-    return "" if tight else f"{C_SUBTEXT}🕒 {time.strftime('%H:%M:%S')}{RESET}"
 
 def _context_pct(data: Dict[str, Any]) -> float:
     return round(_num(_safe_dict(data.get("context_window")).get("used_percentage")), 6)
@@ -845,8 +806,9 @@ def _context_disp(data: Dict[str, Any], *, size: str, tight: int = 0) -> str:
 def _quota_disp(bucket: Dict[str, Any], kind: str, *, size: str, tight: int = 0) -> str:
     used = _quota_used(bucket)
     pct = used or 0.0
-    color, label_color, label, icon = (
-        (get_5h_color, C_LAVENDER, "5H", "⏱️") if kind == "5h" else (get_7d_color, C_YELLOW, "7D", "📅")
+    color, label_color, label, icon, reset_style = (
+        (get_5h_color, C_LAVENDER, "5H", "⏱️", "%H:%M") if kind == "5h"
+        else (get_7d_color, C_YELLOW, "7D", "📅", "%a")
     )
     value = _pct_disp(_quota_text(bucket), pct, color)
     if size == "micro":
@@ -854,12 +816,7 @@ def _quota_disp(bucket: Dict[str, Any], kind: str, *, size: str, tight: int = 0)
 
     width = 5 if tight >= 2 else (12 if size == "large" else 10)
     bar = f"{C_SUBTEXT}{'─' * width}{RESET}" if used is None else generate_bar(pct, width, kind)
-    reset = ""
-    if used is not None and tight < 3:
-        if kind == "5h":
-            reset = format_time_remaining(_num(bucket.get("reset_in_seconds"), None))
-        else:
-            reset = format_reset_day(bucket.get("reset_time") or bucket.get("reset_in_seconds"))
+    reset = _reset_text(bucket, reset_style) if used is not None and tight < 3 else ""
     suffix = f" ({reset})" if reset else ""
     if size == "large":
         return f"{icon} {label} Quota: {value} [{bar}]{suffix}"
@@ -877,7 +834,6 @@ def _usage_line(data: Dict[str, Any], *, size: str, tight: int) -> str:
         _context_disp(data, size=size, tight=tight),
         *_quota_disps(data, size=size, tight=tight),
         _banked_resets(data, size=size),
-        _clock(tight),
     ]))
 
 def _workspace(data: Dict[str, Any]) -> Tuple[str, Tuple[str, Dict[str, int], str]]:
@@ -990,7 +946,7 @@ def render_large(data: Dict[str, Any], tight: int = 0) -> str:
     if banked:
         line3 += f" {sep} {banked}"
 
-    line4 = f" {sep} ".join(filter(None, [*_quota_disps(data, size="large", tight=tight), _clock(tight)]))
+    line4 = f" {sep} ".join(_quota_disps(data, size="large", tight=tight))
     return _join([line1, line2, line3, line4])
 
 def render_micro(data: Dict[str, Any], tight: int = 0) -> str:
@@ -1024,7 +980,7 @@ def canonical_size(size: str) -> str:
 _FIT_ORDER = [
     ("large", 0), ("large", 1),
     ("medium", 0), ("medium", 1), ("medium", 2), ("medium", 3),
-    ("small", 0), ("small", 1), ("small", 2), ("small", 3),
+    ("small", 0), ("small", 2), ("small", 3),
     ("micro", 0), ("micro", 1), ("micro", 2),
 ]
 

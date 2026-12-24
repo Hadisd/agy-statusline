@@ -121,28 +121,6 @@ class QuotaRefreshTest(unittest.TestCase):
                     self.assertIn("7D 1%", plain)
                     spawn.assert_called_once()
 
-    def test_cached_reset_countdown_ticks_and_expires_without_a_refresh(self):
-        now = 1800000000.0
-        reset = datetime.fromtimestamp(now + 300, timezone.utc).isoformat()
-        with patch.object(statusline_engine.time, "time", return_value=now):
-            quota = statusline_engine.parse_usage_quota(
-                f"Gemini Models\tFive Hour Limit Remaining\t50%\t{reset}\n"
-            )
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
-            "XDG_CACHE_HOME": directory, "AGY_STATUSLINE_LIVE_QUOTA": "1",
-        }), patch.object(statusline_engine.subprocess, "Popen"):
-            cache = statusline_engine._quota_cache_path()
-            cache.parent.mkdir(parents=True)
-            cache.write_text(json.dumps({"ts": now, "quota": quota}))
-            for elapsed, remaining in ((60, 240), (600, 0)):
-                with self.subTest(elapsed=elapsed), patch.object(
-                    statusline_engine.time, "time", return_value=now + elapsed
-                ):
-                    payload = {"model": "Gemini Flash"}
-                    statusline_engine.apply_live_quota(payload)
-                    _, bucket = statusline_engine.find_quota_buckets(payload)
-                    self.assertEqual(remaining, bucket["reset_in_seconds"])
-
     def test_cached_buckets_win_over_session_aliases_and_keep_missing_limits(self):
         now = time.time()
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
@@ -458,10 +436,10 @@ class AgentModeBadgeTest(unittest.TestCase):
                     self.assertEqual(statusline_engine.resolve_execution_mode(payload), "")
 
 
-class ResetDayTest(unittest.TestCase):
-    def test_no_weekday_without_a_pending_reset(self):
+class ResetTimeTest(unittest.TestCase):
+    def test_no_time_without_a_pending_reset(self):
         now = 1800000000.0
-        future = now + 3 * 86400
+        future = datetime.fromtimestamp(now + 3 * 86400, timezone.utc).isoformat()
         with patch.object(statusline_engine.time, "time", return_value=now):
             for value in (
                 "1970-01-01T00:00:00Z",
@@ -469,13 +447,30 @@ class ResetDayTest(unittest.TestCase):
                 "not a time", 0, -5, None, True,
             ):
                 with self.subTest(value=value):
-                    self.assertEqual("", statusline_engine.format_reset_day(value))
-            expected = time.strftime("%a", time.localtime(future))
-            self.assertEqual(
-                expected,
-                statusline_engine.format_reset_day(datetime.fromtimestamp(future, timezone.utc).isoformat()),
-            )
-            self.assertEqual(expected, statusline_engine.format_reset_day(3 * 86400))
+                    self.assertEqual("", statusline_engine._reset_text({"reset_time": value}, "%a"))
+            for style in ("%a", "%H:%M"):
+                self.assertEqual(
+                    time.strftime(style, time.localtime(now + 3 * 86400)),
+                    statusline_engine._reset_text({"reset_time": future}, style),
+                )
+
+    def test_nothing_on_screen_goes_out_of_date_while_idle(self):
+        # agy redraws only when something happens, so an idle screen can be hours old.
+        reset = int(time.time()) + 4 * 3600
+        iso = datetime.fromtimestamp(reset, timezone.utc).isoformat()
+        for size in statusline_engine.RENDERERS:
+            with self.subTest(size=size):
+                early, late = (
+                    _render(size, {"model": "Gemini Flash", "quota": {
+                        key: {"remaining_fraction": 0.5, "reset_time": iso, "reset_in_seconds": left}
+                        for key in ("gemini-5h", "gemini-weekly")
+                    }})[1] for left in (4 * 3600, 3 * 3600)
+                )
+                self.assertEqual(early, late)
+                self.assertNotRegex(early, r"\d\d:\d\d:\d\d")
+                if size != "micro":
+                    self.assertIn(time.strftime("(%H:%M)", time.localtime(reset)), early)
+                    self.assertIn(time.strftime("(%a)", time.localtime(reset)), early)
 
     def test_unused_quota_group_renders_without_a_reset_day(self):
         # agy's /usage reports a group nobody has used yet with an epoch reset.
@@ -537,10 +532,10 @@ class AutoShrinkTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             payload = _busy_payload(directory)
             full = statusline_engine.fit_layout("medium", {**payload, "terminal_width": 200})
-            self.assertIn("🕒", full)
-            narrow = statusline_engine.fit_layout("medium", {**payload, "terminal_width": 100})
+            self.assertIn("Artifacts", full)
+            narrow = statusline_engine.fit_layout("medium", {**payload, "terminal_width": 90})
             self.assertEqual(3, len(narrow.split("\n")))
-            self.assertNotIn("🕒", narrow)
+            self.assertNotIn("Artifacts", narrow)
             self.assertEqual(1, len(statusline_engine.fit_layout("large", {**payload, "terminal_width": 30}).split("\n")))
 
     def test_refitting_runs_git_once(self):
@@ -654,6 +649,7 @@ class UsageJsonAndDisabledQuotaTest(unittest.TestCase):
         self.assertAlmostEqual(0.7506, quota["gemini-weekly"]["remaining_fraction"])
         self.assertAlmostEqual(0.7208, quota["gemini-5h"]["remaining_fraction"])
         self.assertEqual({"disabled": True}, quota["3p-5h"])
+        self.assertEqual("2026-12-04T04:43:16Z", quota["gemini-5h"]["reset_time"])
 
     def test_disabled_bucket_overrides_stale_session_and_renders_na(self):
         now = time.time()
