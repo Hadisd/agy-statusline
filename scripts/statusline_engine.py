@@ -298,11 +298,10 @@ def find_quota_buckets(data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
 # configured, so it is only a backup: agy keeps an active session's quota fresh.
 _REFRESH_EVERY = 300
 _STALE_AFTER = 2 * _REFRESH_EVERY
-_USAGE_JSON_TIMEOUT = 15
-_USAGE_TEXT_TIMEOUT = 20
-# Must outlast a refresh that runs into both timeouts, or a second one starts
+_USAGE_TIMEOUT = 20
+# Must outlast a refresh that runs into its timeout, or a second one starts
 # alongside it.
-_REFRESH_LOCK_EXPIRY = _USAGE_JSON_TIMEOUT + _USAGE_TEXT_TIMEOUT + 10
+_REFRESH_LOCK_EXPIRY = _USAGE_TIMEOUT + 10
 
 def _quota_cache_path() -> Path:
     base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
@@ -321,95 +320,16 @@ def _read_quota_cache() -> Dict[str, Any]:
     except (OSError, ValueError):
         return {}
 
-def _usage_family(group: str) -> str:
-    group = group.lower()
-    if "argon" in group:
-        return "gemini-argon-wtu"
-    if "gemini" in group:
-        return "gemini"
-    if "claude" in group or "gpt" in group:
-        return "3p"
-    return ""
-
-def _usage_window(label: str) -> str:
-    label = label.lower()
-    if "week" in label or "7d" in label:
-        return "weekly"
-    if "five hour" in label or "5h" in label:
-        return "5h"
-    return ""
-
-def parse_usage_quota(output: str) -> Dict[str, Any]:
-    """Normalize the TSV returned by `agy -p /usage`, without model calls."""
-    quota = {}
-    for line in output.splitlines():
-        fields = line.split("\t")
-        if len(fields) < 3:
-            continue
-        group, label, percentage = fields[:3]
-        family, window = _usage_family(group), _usage_window(label)
-        if not family or not window:
-            continue
-        pct_str = percentage.strip()
-        if pct_str.lower() == "disabled":
-            quota[f"{family}-{window}"] = {"disabled": True}
-            continue
-        if not pct_str.endswith("%"):
-            continue
-        try:
-            remaining = float(pct_str[:-1]) / 100
-        except ValueError:
-            continue
-        if not 0 <= remaining <= 1:
-            continue
-        bucket: Dict[str, Any] = {"remaining_fraction": remaining}
-        if len(fields) > 3:
-            bucket["reset_time"] = fields[3].strip()
-        quota[f"{family}-{window}"] = bucket
-    return quota
-
 def parse_usage_json(output: str) -> Dict[str, Any]:
-    """Normalize the JSON returned by `agy usage --json` (agy 1.5.22+)."""
+    """The limits in `agy usage --json`, in the form the payload's quota has."""
     try:
-        payload = json.loads(output)
-    except ValueError:
+        return {
+            bucket["id"]: {key: bucket[key] for key in ("remaining_fraction", "reset_time", "disabled") if key in bucket}
+            for group in json.loads(output)["command"]["data"]["groups"]
+            for bucket in group.get("buckets") or ()
+        }
+    except (ValueError, LookupError, TypeError, AttributeError):
         return {}
-    if not isinstance(payload, dict):
-        return {}
-    groups = _safe_dict(_safe_dict(payload.get("command")).get("data")).get("groups")
-    quota: Dict[str, Any] = {}
-    if isinstance(groups, list):
-        for group in groups:
-            if not isinstance(group, dict):
-                continue
-            group_name = str(group.get("name") or "")
-            buckets = group.get("buckets")
-            if not isinstance(buckets, list):
-                continue
-            for raw in buckets:
-                if not isinstance(raw, dict):
-                    continue
-                key = str(raw.get("id") or "").strip()
-                if not key:
-                    family = _usage_family(group_name)
-                    window = _usage_window(str(raw.get("window") or raw.get("name") or ""))
-                    key = f"{family}-{window}" if family and window else ""
-                if not key:
-                    continue
-                if raw.get("disabled") is True:
-                    quota[key] = {"disabled": True}
-                    continue
-                remaining = raw.get("remaining_fraction")
-                if isinstance(remaining, bool) or not isinstance(remaining, (int, float)) or not 0 <= remaining <= 1:
-                    continue
-                bucket: Dict[str, Any] = {"remaining_fraction": float(remaining)}
-                if raw.get("reset_time"):
-                    bucket["reset_time"] = raw["reset_time"]
-                quota[key] = bucket
-    if quota:
-        return quota
-    response_text = payload.get("response")
-    return parse_usage_quota(response_text) if isinstance(response_text, str) else {}
 
 def refresh_quota() -> int:
     """Refresh outside the render process, using the CLI's own account/backend."""
@@ -418,25 +338,14 @@ def refresh_quota() -> int:
     result = 1
     try:
         with tempfile.TemporaryDirectory(prefix="agy-statusline-") as directory:
-            log_file = str(Path(directory) / "usage.log")
-            env = {**os.environ, "AGY_STATUSLINE_LIVE_QUOTA": "0"}
-            quota: Dict[str, Any] = {}
-            try:
-                response = subprocess.run(
-                    ["agy", "--log-file", log_file, "usage", "--json"],
-                    capture_output=True, text=True, check=True, timeout=_USAGE_JSON_TIMEOUT, env=env,
-                )
-                quota = parse_usage_json(response.stdout)
-            except subprocess.SubprocessError:
-                pass
-            if not quota:
-                response = subprocess.run(
-                    ["agy", "--log-file", log_file, "-p", "/usage", "--print-timeout", "15s"],
-                    capture_output=True, text=True, check=True, timeout=_USAGE_TEXT_TIMEOUT, env=env,
-                )
-                quota = parse_usage_quota(response.stdout)
+            response = subprocess.run(
+                ["agy", "--log-file", str(Path(directory) / "usage.log"), "usage", "--json"],
+                capture_output=True, text=True, check=True, timeout=_USAGE_TIMEOUT,
+                env={**os.environ, "AGY_STATUSLINE_LIVE_QUOTA": "0"},
+            )
+        quota = parse_usage_json(response.stdout)
         if not quota:
-            raise ValueError("no quota rows in /usage output")
+            raise ValueError("no limits in the output of agy usage")
         state = {"quota": quota, "ts": time.time()}
         result = 0
     except (OSError, ValueError, subprocess.SubprocessError):

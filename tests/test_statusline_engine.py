@@ -175,17 +175,18 @@ class QuotaRefreshTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             agy = root / "agy"
-            usage = (
-                "Gemini Models\tWeekly Limit Remaining\t97%\t2099-10-22T23:46:51Z\n"
-                "Gemini Models\tFive Hour Limit Remaining\t89%\t2099-10-16T04:46:51Z\n"
-                "Claude and GPT models\tWeekly Limit Remaining\t100%\t2099-10-23T04:10:35Z\n"
-                "Gemini 4 Argon\tGemini 4 Argon Weekly Limit\t69%\t2099-10-23T03:24:21Z\n"
-            )
-            agy.write_text(
-                f"#!{sys.executable}\nimport sys\n"
-                "assert sys.argv[sys.argv.index('-p') + 1] == '/usage'\n"
-                f"print({usage!r}, end='')\n"
-            )
+            usage = json.dumps({"command": {"data": {"groups": [
+                {"name": "Gemini Models", "buckets": [
+                    {"id": "gemini-weekly", "remaining_fraction": 0.97, "reset_time": "2099-10-22T23:46:51Z"},
+                    {"id": "gemini-5h", "remaining_fraction": 0.89, "reset_time": "2099-10-16T04:46:51Z"},
+                ]},
+                {"name": "Claude and GPT models", "buckets": [{"id": "3p-weekly", "remaining_fraction": 1}]},
+                {"name": "Gemini 4 Argon", "buckets": [
+                    {"id": "gemini-argon-wtu-weekly", "remaining_fraction": 0.69, "reset_time": "2099-10-23T03:24:21Z"},
+                ]},
+                {"name": "A group without limits"},
+            ]}}})
+            agy.write_text(f"#!{sys.executable}\nprint({usage!r})\n")
             agy.chmod(0o700)
             env = {
                 **os.environ,
@@ -219,12 +220,14 @@ class QuotaRefreshTest(unittest.TestCase):
             self.assertIn("5H N/A", plain)
 
             # A failed refresh must retain the last valid quota, not show zero.
-            agy.write_text(f"#!{sys.executable}\nimport sys\nsys.exit(1)\n")
+            # It also must not start agy again: each start costs seconds of CPU time.
+            agy.write_text(f"#!{sys.executable}\nimport sys\nprint('called', file=open({str(root / 'calls')!r}, 'a'))\nsys.exit(1)\n")
             failed = subprocess.run(
                 [sys.executable, str(engine), "--refresh-quota"],
                 env=env, capture_output=True, text=True, timeout=3,
             )
             self.assertEqual(1, failed.returncode)
+            self.assertEqual("called\n", (root / "calls").read_text())
             self.assertIn("7D 31%", render())
 
 
@@ -655,19 +658,15 @@ class UsageJsonAndDisabledQuotaTest(unittest.TestCase):
 
     def test_disabled_bucket_overrides_stale_session_and_renders_na(self):
         now = time.time()
-        tsv = (
-            "Claude and GPT models\tWeekly Limit Remaining\t0%\t2026-12-10T00:00:00Z\n"
-            "Claude and GPT models\tFive Hour Limit Remaining\tdisabled\t\n"
-        )
-        parsed = statusline_engine.parse_usage_quota(tsv)
-        self.assertEqual({"disabled": True}, parsed["3p-5h"])
-
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
             "XDG_CACHE_HOME": directory, "AGY_STATUSLINE_LIVE_QUOTA": "1",
         }):
             cache = statusline_engine._quota_cache_path()
             cache.parent.mkdir(parents=True)
-            cache.write_text(json.dumps({"ts": now, "quota": parsed}))
+            cache.write_text(json.dumps({"ts": now, "quota": {
+                "3p-weekly": {"remaining_fraction": 0.0, "reset_time": "2099-12-10T00:00:00Z"},
+                "3p-5h": {"disabled": True},
+            }}))
             payload = {
                 "model": {"display_name": "Claude Opus 5.5 (High)"},
                 "quota": {
@@ -687,7 +686,13 @@ class UsageJsonAndDisabledQuotaTest(unittest.TestCase):
                     if size != "micro":
                         self.assertIn("────", five_hour)
 
-    def test_refresh_quota_prefers_agy_usage_json_subcommand(self):
+    def test_unexpected_usage_output_gives_no_quota(self):
+        for output in ("", "not json", "[]", "{}", '{"command": null}', '{"command": {"data": {"groups": 5}}}',
+                       '{"command": {"data": {"groups": [null]}}}', '{"command": {"data": {"groups": [{"buckets": [{}]}]}}}'):
+            with self.subTest(output=output):
+                self.assertEqual({}, statusline_engine.parse_usage_json(output))
+
+    def test_refresh_quota_uses_agy_usage_json(self):
         usage_json = json.dumps({
             "status": "SUCCESS",
             "command": {
@@ -893,7 +898,7 @@ class RefreshIntervalTest(unittest.TestCase):
 
 class RefreshLockTest(unittest.TestCase):
     def test_lock_outlasts_the_longest_refresh(self):
-        longest = statusline_engine._USAGE_JSON_TIMEOUT + statusline_engine._USAGE_TEXT_TIMEOUT
+        longest = statusline_engine._USAGE_TIMEOUT
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
             "XDG_CACHE_HOME": directory, "AGY_STATUSLINE_LIVE_QUOTA": "1",
         }), patch.object(statusline_engine.subprocess, "Popen") as spawn:
