@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -166,6 +167,51 @@ class GitOptionalLocksTest(unittest.TestCase):
             check(0, 1)
             git("add", "f.txt")
             check(1, 0)
+
+
+class SlowRepoTest(unittest.TestCase):
+    def test_branch_is_shown_when_git_status_takes_too_long(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, plain_folder, bin_dir = (root / name for name in ("repo", "plain", "bin"))
+            plain_folder.mkdir()
+            bin_dir.mkdir()
+
+            def git(*args):
+                subprocess.run(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                     "-c", "commit.gpgsign=false", *map(str, args)],
+                    capture_output=True, check=True, timeout=5,
+                )
+
+            git("init", "-b", "main", repo)
+            git("-C", repo, "commit", "--allow-empty", "-m", "init")
+            slow = bin_dir / "git"
+            slow.write_text(
+                f'#!/bin/sh\ncase " $* " in *" status "*) exec sleep 5 ;; esac\nexec "{shutil.which("git")}" "$@"\n'
+            )
+            slow.chmod(0o700)
+            path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+            with patch.dict(statusline_engine.GIT_ENV, {"PATH": path}), patch.object(
+                statusline_engine, "_GIT_TIMEOUT", 0.1
+            ):
+                for size, on_main, detached in (
+                    ("small", "🌿(main)", "🌿(HEAD)"), ("medium", "🌿(main)", "🌿(HEAD)"),
+                    ("large", "🌿 Git: main", "🌿 Git: HEAD"),
+                ):
+                    with self.subTest(size=size):
+                        git("-C", repo, "switch", "main")
+                        for expected in (on_main, detached):
+                            plain = self._render(size, repo)
+                            self.assertIn(expected, plain)
+                            # Nobody knows whether it is clean.
+                            for claim in ("✅", "📝", "Clean", "Modified", "staged"):
+                                self.assertNotIn(claim, plain)
+                            git("-C", repo, "switch", "--detach", "main")
+                        self.assertNotIn("🌿", self._render(size, plain_folder))
+
+    def _render(self, size, cwd):
+        return re.sub(r"\x1b\[[0-9;]*[mK]", "", statusline_engine.RENDERERS[size]({"cwd": str(cwd)}))
 
 
 class UntrustedRepoTest(unittest.TestCase):

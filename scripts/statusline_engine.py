@@ -661,26 +661,37 @@ def _parse_git_branch(header: str) -> str:
             break
     return summary.split("...", 1)[0].strip() or "HEAD"
 
+# agy stops the statusline after 5 seconds, and turns it off if that keeps happening.
+_GIT_TIMEOUT = 2
+
 _NO_GIT_COUNTS = {"staged": 0, "unstaged": 0, "untracked": 0, "conflicted": 0}
+
+def _run_git(cwd: str, *args: str, timeout: float) -> "subprocess.CompletedProcess[str]":
+    # The -c options stop commands planted in a folder's files: a monitor named
+    # in its git config, and a bare repo hidden in a normal clone.
+    return subprocess.run(
+        ["git", "-C", cwd, "-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", *args],
+        capture_output=True, text=True, check=False, timeout=timeout, env=GIT_ENV,
+    )
 
 def get_git_status(cwd: str, vcs_payload: Any = None) -> Tuple[str, Dict[str, int], str]:
     """Returns (branch, counts, mod_disp); branch is "" outside a repo.
 
     mod_disp is the dirty/clean indicator (📝 symbols or ✅), separate so
-    callers can place it at the end of the line.
+    callers can place it at the end of the line. It is "" when git needs too
+    long to tell.
     """
     vcs = _safe_dict(vcs_payload)
     branch = str(vcs.get("branch") or "")
     try:
         # Single git call with timeout: this runs on every prompt render, so
         # avoiding extra git invocations keeps redraws fast and non-blocking.
-        # The -c options stop commands planted in a folder's files: a monitor
-        # named in its git config, and a bare repo hidden in a normal clone.
-        status_proc = subprocess.run(
-            ["git", "-C", cwd, "-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit",
-             "status", "--porcelain", "--branch", "--ahead-behind"],
-            capture_output=True, text=True, check=False, timeout=2, env=GIT_ENV
-        )
+        try:
+            status_proc = _run_git(cwd, "status", "--porcelain", "--branch", "--ahead-behind", timeout=_GIT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            # Too many files to scan in time, but the branch name is quick to read.
+            head = _run_git(cwd, "branch", "--show-current", timeout=1)
+            return head.stdout.strip() or ("" if head.returncode else "HEAD"), dict(_NO_GIT_COUNTS), ""
         if status_proc.returncode != 0:
             return "", dict(_NO_GIT_COUNTS), ""
 
@@ -906,14 +917,16 @@ def render_large(data: Dict[str, Any], tight: int = 0) -> str:
     art_disp = f"📄 Artifacts: {C_LAVENDER}{_num(data.get('artifact_count'))}{RESET}"
     line1 = f" {sep} ".join([model_disp, state_disp, art_disp, mode_disp])
 
-    cwd, (branch, counts, _) = _workspace(data)
+    cwd, (branch, counts, dirty_disp) = _workspace(data)
     line2 = f"📂 Workspace: {C_SUBTEXT}{format_dir_path(cwd, max_len=48 if tight else None)}{RESET}"
     if branch:
         branch_disp = f"{C_GREEN}{_branch_label(branch, tight)}{RESET}{format_git_sync(counts)}"
         staged, unstaged, untracked, conflicted = (
             counts[key] for key in ("staged", "unstaged", "untracked", "conflicted")
         )
-        if not any((staged, unstaged, untracked, conflicted)):
+        if not dirty_disp:
+            git_disp = f"🌿 Git: {branch_disp}"
+        elif not any((staged, unstaged, untracked, conflicted)):
             git_disp = f"🌿 Git: {branch_disp} {C_GREEN}✅ Clean{RESET}"
         else:
             conflict_part = f", conflicted: {C_RED}{conflicted}{RESET}" if conflicted else ""
