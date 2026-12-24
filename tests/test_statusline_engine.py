@@ -130,10 +130,10 @@ class QuotaRefreshTest(unittest.TestCase):
             )
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
             "XDG_CACHE_HOME": directory, "AGY_STATUSLINE_LIVE_QUOTA": "1",
-        }):
+        }), patch.object(statusline_engine.subprocess, "Popen"):
             cache = statusline_engine._quota_cache_path()
             cache.parent.mkdir(parents=True)
-            cache.write_text(json.dumps({"ts": now, "quota": quota, "retry_after": now + 2000}))
+            cache.write_text(json.dumps({"ts": now, "quota": quota}))
             for elapsed, remaining in ((60, 240), (600, 0)):
                 with self.subTest(elapsed=elapsed), patch.object(
                     statusline_engine.time, "time", return_value=now + elapsed
@@ -776,10 +776,10 @@ class CacheAgeTest(unittest.TestCase):
         now = time.time()
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
             "XDG_CACHE_HOME": directory, "AGY_STATUSLINE_LIVE_QUOTA": "1",
-        }):
+        }), patch.object(statusline_engine.subprocess, "Popen"):
             cache = statusline_engine._quota_cache_path()
             cache.parent.mkdir(parents=True)
-            cache.write_text(json.dumps({"ts": now - age, "retry_after": now + 600, "quota": cached}))
+            cache.write_text(json.dumps({"ts": now - age, "quota": cached}))
             payload = {"model": model, "quota": session}
             statusline_engine.apply_live_quota(payload)
             return tuple(map(statusline_engine._quota_text, statusline_engine.find_quota_buckets(payload)))
