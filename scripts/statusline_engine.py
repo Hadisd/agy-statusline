@@ -2,8 +2,8 @@
 """
 Awesome Statusline Engine for Antigravity CLI
 ==============================================
-Supports 4 size levels, 5 color themes, and accurate mode detection
-(excluding model names), artifact status & detailed Git indicators:
+Supports 4 size levels, 5 color themes, the permission mode, artifact status
+& detailed Git indicators:
 - micro  (xs)  1 line:  Model + Ctx/5H/7D percentages only
 - small  (s)   2 lines: Compact layout (Line 1: Model, State, Mode, Path, Git, Artifacts 📄N ⚙️M)
 - medium (m)   3 lines: Balanced layout with Model, State, Mode, Artifacts, Path & Git
@@ -218,10 +218,11 @@ def _recency(bucket: Dict[str, Any]) -> Tuple[bool, bool, float, float]:
     They carry no timestamp, but usage only grows until the limit resets: a
     later reset is newer, then more usage. A reading without a usable number
     counts as the oldest, and one that says agy turned the limit off as the
-    newest.
+    newest, unless it was saved long ago.
     """
     used = _quota_used(bucket)
-    return bucket.get("disabled") is True, used is not None, _reset_at(bucket), used or 0.0
+    turned_off = bucket.get("disabled") is True and not bucket.get("_stale")
+    return turned_off, used is not None, _reset_at(bucket), used or 0.0
 
 def _quota_text(bucket: Dict[str, Any]) -> str:
     used = _quota_used(bucket)

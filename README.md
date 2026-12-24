@@ -67,7 +67,9 @@ The Git segment in `small`, `medium`, and `large` shows upstream differences:
 `↑2 ↓1` means two commits to push and one to pull. Counts use the upstream
 history from your last fetch; zero counts and branches without an upstream
 show no arrows. If `git status` needs more than 2 seconds, as it can in a huge
-repo, only the branch name is shown.
+repo, only the branch name is shown. Until you answer `agy`'s question whether
+you trust a folder, the statusline doesn't run Git in it, because a repo's own
+settings can name commands for Git to run.
 
 Quota bars show **used** quota. For example, `/usage` reporting 69% remaining
 corresponds to 31% used in the statusline. Percentages round down, so `100%`

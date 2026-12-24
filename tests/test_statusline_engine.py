@@ -821,12 +821,24 @@ class CacheAgeTest(unittest.TestCase):
             statusline_engine.apply_live_quota(payload)
             return tuple(map(statusline_engine._quota_text, statusline_engine.find_quota_buckets(payload)))
 
-    def test_newer_of_the_session_and_saved_readings_is_shown(self):
-        def reading(used, resets_in):
-            reset = datetime.fromtimestamp(int(time.time()) + resets_in, timezone.utc).isoformat()
-            return {"remaining_fraction": 1 - used / 100, "reset_time": reset}
+    @staticmethod
+    def _reading(used, resets_in):
+        reset = datetime.fromtimestamp(int(time.time()) + resets_in, timezone.utc).isoformat()
+        return {"remaining_fraction": 1 - used / 100, "reset_time": reset}
 
-        unused = {"remaining_fraction": 1.0}
+    def test_limit_that_agy_turned_off_is_na_unless_only_an_old_check_says_so(self):
+        off, number = {"disabled": True}, self._reading(95, 3600)
+        for age, saved, session, expected in (
+            (10, off, number, "N/A"), (590, off, number, "N/A"), (610, off, number, "95%"),
+            (10, number, off, "N/A"), (610, number, off, "N/A"),
+        ):
+            with self.subTest(age=age, session=session):
+                self.assertEqual((expected, expected), self._apply(
+                    age, {"gemini-weekly": saved, "gemini-5h": saved}, {"gemini-weekly": session, "gemini-5h": session},
+                ))
+
+    def test_newer_of_the_session_and_saved_readings_is_shown(self):
+        reading, unused = self._reading, {"remaining_fraction": 1.0}
         for session, saved, winner, expected in (
             # Usage only grows until the limit resets, so more used is newer.
             (reading(40, 3600), reading(30, 3600), "session", "40%"),
@@ -843,12 +855,9 @@ class CacheAgeTest(unittest.TestCase):
             (None, reading(40, 3600), "saved", "40%"),
             ({"reset_in_seconds": 60}, reading(40, 3600), "saved", "40%"),
             (reading(40, 3600), None, "session", "40%"),
-            # A limit that agy turned off has no usage to show.
-            ({"disabled": True}, reading(95, 3600), "session", "N/A"),
-            (reading(95, 3600), {"disabled": True}, "saved", "N/A"),
         ):
             for age in (10, 590, 610, 172800):
-                old = winner == "saved" and age > 600 and expected != "N/A"
+                old = winner == "saved" and age > 600
                 with self.subTest(session=session, saved=saved, age=age):
                     self.assertEqual(
                         (expected + (" ⌛" if old else ""),) * 2,
