@@ -143,8 +143,9 @@ def mode_color(mode: str) -> str:
     return BOLD + C_PEACH
 
 # Modes the compact layouts leave unmarked: the 🎯 badge flags a mode you
-# switched to (plan, accept-edits). agy's default Agent Mode has been "auto"
-# since 1.5.7 (older versions sent "" for Default); large still names it.
+# switched to (plan, accept-edits). "auto" is agy's default since 1.5.7. "" is
+# the mode that asks before acting, which agy calls "request review"; it was
+# "default" before 1.6.2. large names every mode.
 _QUIET_MODES = {"", "auto", "default"}
 
 def _warn_icon(pct: float, threshold: float = 90.0) -> str:
@@ -900,7 +901,8 @@ def render_large(data: Dict[str, Any], tight: int = 0) -> str:
     state_disp = f"{state_icon} State: {state_color}{state_label.upper()}{RESET}"
 
     exec_mode = resolve_execution_mode(data)
-    mode_disp = f"🎯 Mode: {mode_color(exec_mode)}{exec_mode.upper() or 'DEFAULT'}{RESET}"
+    mode_name = "REQUEST REVIEW" if exec_mode in ("", "default") else exec_mode.upper()
+    mode_disp = f"🎯 Mode: {mode_color(exec_mode)}{mode_name}{RESET}"
     art_disp = f"📄 Artifacts: {C_LAVENDER}{_num(data.get('artifact_count'))}{RESET}"
     line1 = f" {sep} ".join([model_disp, state_disp, art_disp, mode_disp])
 

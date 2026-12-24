@@ -405,8 +405,8 @@ class AgentModeBadgeTest(unittest.TestCase):
     def test_default_auto_mode_stays_quiet_but_switched_modes_show(self):
         for mode, badge, large in (
             ("auto", None, "🎯 Mode: AUTO"),
-            ("default", None, "🎯 Mode: DEFAULT"),
-            ("", None, "🎯 Mode: DEFAULT"),
+            ("default", None, "🎯 Mode: REQUEST REVIEW"),
+            ("", None, "🎯 Mode: REQUEST REVIEW"),
             ("plan", "🎯 PLAN", "🎯 Mode: PLAN"),
             ("accept-edits", "🎯 ACCEPT-EDITS", "🎯 Mode: ACCEPT-EDITS"),
         ):
