@@ -168,5 +168,67 @@ class GitOptionalLocksTest(unittest.TestCase):
             check(1, 0)
 
 
+class UntrustedRepoTest(unittest.TestCase):
+    """A repo's own settings can name commands that git runs."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.ran = self.root / "ran"
+
+    def _git(self, *args):
+        subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "-c", "commit.gpgsign=false", *map(str, args)],
+            capture_output=True, check=True, timeout=5,
+        )
+
+    def _script(self, name, last_line):
+        path = self.root / name
+        path.write_text(f"#!/bin/sh\necho {name} >> '{self.ran}'\n{last_line}\n")
+        path.chmod(0o700)
+        return path
+
+    def _render(self, cwd, state):
+        payload = {"model": "Gemini Flash", "cwd": str(cwd), "agent_state": state}
+        for size in ("small", "medium", "large"):
+            plain = re.sub(r"\x1b\[[0-9;]*[mK]", "", statusline_engine.fit_layout(size, dict(payload)))
+            self.assertIn(cwd.name, plain)
+            yield plain
+
+    def test_git_waits_until_the_folder_is_trusted(self):
+        repo = self.root / "repo"
+        self._git("init", "-b", "main", repo)
+        (repo / "a.txt").write_text("one\n")
+        self._git("-C", repo, "add", "a.txt")
+        self._git("-C", repo, "commit", "-m", "init")
+        self._git("-C", repo, "config", "core.fsmonitor", self._script("fsmonitor", "exit 1"))
+        self._git("-C", repo, "config", "filter.planted.clean", self._script("filter", "cat"))
+        (repo / ".git" / "info" / "attributes").write_text("* filter=planted\n")
+        (repo / "a.txt").write_text("two\n")
+
+        # The states agy sends while "Do you trust the contents of this project?" is open.
+        for state in ("authenticating", "initializing"):
+            for plain in self._render(repo, state):
+                self.assertNotIn("main", plain)
+        self.assertFalse(self.ran.exists(), "git ran in a folder that isn't trusted yet")
+        for plain in self._render(repo, "idle"):
+            self.assertIn("main", plain)
+        self.assertNotIn("fsmonitor", self.ran.read_text())
+
+    def test_repo_planted_inside_a_trusted_clone_is_ignored(self):
+        # `git clone` can't bring a .git/config, but plain files can form a bare repo.
+        clone, planted = self.root / "clone", self.root / "clone" / "vendor"
+        self._git("init", "-b", "main", clone)
+        self._git("init", "--bare", "-b", "evil", planted)
+        self._git("-C", planted, "config", "core.bare", "false")
+        self._git("-C", planted, "config", "core.worktree", planted)
+        self._git("-C", planted, "config", "core.fsmonitor", self._script("fsmonitor", "exit 1"))
+        for plain in self._render(planted, "idle"):
+            self.assertNotIn("evil", plain)
+        self.assertFalse(self.ran.exists(), "git used the planted repo's settings")
+
+
 if __name__ == "__main__":
     unittest.main()

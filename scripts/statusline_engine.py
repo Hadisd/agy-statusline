@@ -706,8 +706,11 @@ def get_git_status(cwd: str, vcs_payload: Any = None) -> Tuple[str, Dict[str, in
     try:
         # Single git call with timeout: this runs on every prompt render, so
         # avoiding extra git invocations keeps redraws fast and non-blocking.
+        # The -c options stop commands planted in a folder's files: a monitor
+        # named in its git config, and a bare repo hidden in a normal clone.
         status_proc = subprocess.run(
-            ["git", "-C", cwd, "status", "--porcelain", "--branch", "--ahead-behind"],
+            ["git", "-C", cwd, "-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit",
+             "status", "--porcelain", "--branch", "--ahead-behind"],
             capture_output=True, text=True, check=False, timeout=2, env=GIT_ENV
         )
         if status_proc.returncode != 0:
@@ -871,7 +874,11 @@ def _workspace(data: Dict[str, Any]) -> Tuple[str, Tuple[str, Dict[str, int], st
     """(cwd, git status), kept on `data` so refitting doesn't rerun git."""
     if "_workspace" not in data:
         cwd = _safe_dict(data.get("workspace")).get("current_dir") or data.get("cwd") or os.getcwd()
-        data["_workspace"] = (cwd, get_git_status(cwd, data.get("vcs")))
+        # agy sends these states while it still asks whether you trust the
+        # folder, and git runs commands named in a repo's own settings.
+        untrusted = data.get("agent_state") in ("authenticating", "initializing")
+        git = ("", dict(_NO_GIT_COUNTS), "") if untrusted else get_git_status(cwd, data.get("vcs"))
+        data["_workspace"] = (cwd, git)
     return data["_workspace"]
 
 def _branch_label(branch: str, tight: int) -> str:
