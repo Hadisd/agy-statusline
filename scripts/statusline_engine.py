@@ -211,6 +211,17 @@ def _quota_used(bucket: Dict[str, Any]) -> Optional[float]:
             return None if used > 0 and 0 < _reset_at(bucket) <= time.time() else used
     return None
 
+def _recency(bucket: Dict[str, Any]) -> Tuple[bool, bool, float, float]:
+    """Sorts readings of one limit from oldest to newest by what they say.
+
+    They carry no timestamp, but usage only grows until the limit resets: a
+    later reset is newer, then more usage. A reading without a usable number
+    counts as the oldest, and one that says agy turned the limit off as the
+    newest.
+    """
+    used = _quota_used(bucket)
+    return bucket.get("disabled") is True, used is not None, _reset_at(bucket), used or 0.0
+
 def _quota_text(bucket: Dict[str, Any]) -> str:
     used = _quota_used(bucket)
     if used is None:
@@ -248,11 +259,13 @@ def find_quota_buckets(data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
     limit). Exact JSON key spelling for these buckets isn't documented, so
     they're matched by keyword instead of a fixed key name, and scoped to the
     group the active model belongs to. A model outside every group, such as a
-    custom one, gets no bucket.
+    custom one, gets no bucket. The newer of the session's own reading and the
+    saved one wins (see apply_live_quota).
     """
-    quota = data.get("quota") or data.get("rate_limits") or {}
-    if not isinstance(quota, dict):
-        return {}, {}
+    sources = [
+        source for source in (data.get("quota") or data.get("rate_limits"), data.get("_saved_quota"))
+        if source and isinstance(source, dict)
+    ]
 
     model_obj = data.get("model")
     model_name = ""
@@ -262,36 +275,34 @@ def find_quota_buckets(data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
         model_name = model_obj.lower()
 
     # Pro's Argon bucket is weekly only when present; once merged into Gemini
-    # Models (or on Ultra), Argon uses the shared Gemini buckets.
+    # Models (or on Ultra), Argon uses the shared Gemini buckets. An outdated
+    # reading may still have the old one, so it takes both to believe it.
     group_hints: List[str] = []
     if any(name in model_name for name in ("claude", "gpt")):
         group_hints = ["3p", "claude", "gpt"]
     elif "argon" in model_name:
-        has_argon = any("argon" in key.lower() for key in quota)
+        has_argon = all(any("argon" in key.lower() for key in source) for source in sources)
         group_hints = ["argon"] if has_argon and "ultra" not in str(data.get("plan_tier", "")).lower() else ["gemini"]
     elif any(name in model_name for name in ("gemini", "orchestrator", "neon", "carbon", "hydrogen", "flash")):
         group_hints = ["gemini"]
 
     def pick(keywords: List[str]) -> Dict[str, Any]:
-        matches = [
-            (k, v) for k, v in quota.items()
-            if isinstance(v, dict) and any(kw in k.lower().replace("_", "-") for kw in keywords)
-        ]
-        for hint in group_hints:
-            for k, v in matches:
-                name = k.lower()
-                if hint in name and not (hint == "gemini" and "argon" in name):
-                    return v
-        return {}
+        return max((
+            bucket for source in sources for key, bucket in source.items()
+            if isinstance(bucket, dict)
+            and any(keyword in key.lower().replace("_", "-") for keyword in keywords)
+            and any(hint in key.lower() for hint in group_hints)
+            and ("argon" in key.lower()) == ("argon" in group_hints)
+        ), key=_recency, default={})
 
     weekly = pick(["week", "7d"])
     five_hour = pick(["five-hour", "fivehour", "5h", "5-hour"])
     return weekly, five_hour
 
-# Cached quota is marked stale, then loses to whatever the session reports.
-_CACHE_STALE_AFTER = 120
-_CACHE_TRUSTED_FOR = 300
-_RETRY_DELAY = 60
+# Each refresh costs seconds of CPU time and starts every MCP server you have
+# configured, so it is only a backup: agy keeps an active session's quota fresh.
+_REFRESH_EVERY = 300
+_STALE_AFTER = 2 * _REFRESH_EVERY
 _USAGE_JSON_TIMEOUT = 15
 _USAGE_TEXT_TIMEOUT = 20
 # Must outlast a refresh that runs into both timeouts, or a second one starts
@@ -434,7 +445,7 @@ def refresh_quota() -> int:
         state = {"quota": quota, "ts": time.time()}
         result = 0
     except (OSError, ValueError, subprocess.SubprocessError):
-        state["retry_after"] = time.time() + _RETRY_DELAY
+        state["retry_after"] = time.time() + _REFRESH_EVERY
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         temp = path.with_suffix(f".{os.getpid()}.tmp")
@@ -447,7 +458,10 @@ def refresh_quota() -> int:
     return result
 
 def apply_live_quota(data: Dict[str, Any]) -> None:
-    """Draw the cache immediately and refresh it in the background every minute."""
+    """Add the saved quota to `data`, and refresh it in the background when due.
+
+    All sessions share it: one that sat idle keeps sending its old numbers.
+    """
     if os.environ.get("AGY_STATUSLINE_LIVE_QUOTA", "1").strip().lower() in {"0", "false", "no", "off"}:
         return
     state = _read_quota_cache()
@@ -457,32 +471,12 @@ def apply_live_quota(data: Dict[str, Any]) -> None:
         # Written "in the future": the clock has gone back since. Its real age
         # is unknown, so treat it as too old rather than as fresh for days.
         age = math.inf
-    cached = state.get("quota")
-    if isinstance(cached, dict) and cached:
-        quota = _safe_dict(data.get("quota") or data.get("rate_limits"))
-        live = {}
-        for key, bucket in cached.items():
-            if not isinstance(bucket, dict):
-                continue
-            live[key] = {**bucket, "_stale": age > _CACHE_STALE_AFTER}
-        # The preferred source goes first because bucket selection uses order.
-        # That is the cache, until refreshes have failed for so long that the
-        # session's own values are the better guess; it then only fills gaps.
-        if age <= _CACHE_TRUSTED_FOR:
-            first, second = live, quota
-        else:
-            first = {k: b for k, b in quota.items() if _quota_used(_safe_dict(b)) is not None}
-            second = live
-        has_argon = not first or any("argon" in k.lower() for k in first)
-        data["quota"] = {
-            **first,
-            **{
-                key: bucket for key, bucket in second.items()
-                if key not in first and (has_argon or "argon" not in key.lower())
-            },
-        }
-    # A retry_after further off than one retry delay also means the clock went back.
-    if age < 60 or now < state.get("retry_after", 0) <= now + _RETRY_DELAY:
+    data["_saved_quota"] = {
+        key: {**bucket, "_stale": age > _STALE_AFTER}
+        for key, bucket in _safe_dict(state.get("quota")).items() if isinstance(bucket, dict)
+    }
+    # A retry_after further off than one interval also means the clock went back.
+    if age < _REFRESH_EVERY or now < state.get("retry_after", 0) <= now + _REFRESH_EVERY:
         return
     lock = _quota_cache_path().with_suffix(".lock")
     try:

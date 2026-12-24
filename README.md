@@ -75,17 +75,20 @@ Argon weekly bucket on Pro plans it is selected automatically; otherwise Argon
 and Orchestrator models share the Gemini buckets, and any missing 5H limit
 displays `N/A`. So do both limits when you use a custom model, which has none.
 
-The statusline runs `agy usage --json` (or `agy -p /usage` on versions before
-1.5.22) in the background every 60 seconds because the interactive session can
-keep sending stale quota values. This uses the CLI's
-existing login and built-in quota command. The prompt draws immediately while
-the refresh runs. Cached values older than two minutes show `⌛`, and after five minutes the
-session's own values take over. An unavailable quota displays `N/A`, rather than
+`agy` keeps the quota of an active session up to date, but a session that sat
+idle keeps sending its old numbers. So while you work, the statusline also runs
+`agy usage --json` (or `agy -p /usage` on versions before 1.5.22) in the
+background every 5 minutes, shares the result between your sessions, and shows
+whichever number is newer. This uses the CLI's existing login and built-in quota
+command, and the prompt draws immediately while the check runs. `⌛` marks a saved
+number older than ten minutes. An unavailable quota displays `N/A`, rather than
 a false zero, and so does a limit that has reset until its new number arrives.
 `agy` must be on `PATH`.
 
-Set `AGY_STATUSLINE_LIVE_QUOTA=0` to use only the session's input. To refresh the
-cache immediately, run `python3 scripts/statusline_engine.py --refresh-quota`.
+Each check starts your MCP servers for a few seconds. Set
+`AGY_STATUSLINE_LIVE_QUOTA=0` to turn it off and use only the session's own
+numbers. To check right now, run
+`python3 scripts/statusline_engine.py --refresh-quota`.
 
 No Nerd Font needed: every glyph is a standard emoji/Unicode block.
 

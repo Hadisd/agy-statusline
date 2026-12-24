@@ -814,15 +814,40 @@ class CacheAgeTest(unittest.TestCase):
             statusline_engine.apply_live_quota(payload)
             return tuple(map(statusline_engine._quota_text, statusline_engine.find_quota_buckets(payload)))
 
-    def test_session_quota_wins_once_the_cache_is_too_old(self):
-        cached = {"gemini-weekly": {"remaining_fraction": 0.05}, "gemini-5h": {"remaining_fraction": 0.05}}
-        for key in ("gemini-weekly", "week_gemini"):
-            session = {key: {"remaining_fraction": 0.9}, "gemini-5h": {"reset_in_seconds": 60}}
-            with self.subTest(key=key):
-                self.assertEqual(("95%", "95%"), self._apply(10, cached, session))
-                self.assertEqual(("95% ⌛", "95% ⌛"), self._apply(200, cached, session))
-                # The session doesn't know its 5H balance, so the cache still fills it in.
-                self.assertEqual(("10%", "95% ⌛"), self._apply(172800, cached, session))
+    def test_newer_of_the_session_and_saved_readings_is_shown(self):
+        def reading(used, resets_in):
+            reset = datetime.fromtimestamp(int(time.time()) + resets_in, timezone.utc).isoformat()
+            return {"remaining_fraction": 1 - used / 100, "reset_time": reset}
+
+        unused = {"remaining_fraction": 1.0}
+        for session, saved, winner, expected in (
+            # Usage only grows until the limit resets, so more used is newer.
+            (reading(40, 3600), reading(30, 3600), "session", "40%"),
+            (reading(30, 3600), reading(40, 3600), "saved", "40%"),
+            (reading(40, 3600), reading(40, 3600), "session", "40%"),
+            # Then it starts over with a later reset.
+            (reading(3, 18000), reading(95, 3600), "session", "3%"),
+            (reading(95, 3600), reading(3, 18000), "saved", "3%"),
+            (reading(3, 18000), unused, "session", "3%"),
+            # Usage from before the reset loses to anything.
+            (reading(95, -60), unused, "saved", "0%"),
+            (unused, reading(95, -60), "session", "0%"),
+            # A session doesn't always know its quota, for example right after it starts.
+            (None, reading(40, 3600), "saved", "40%"),
+            ({"reset_in_seconds": 60}, reading(40, 3600), "saved", "40%"),
+            (reading(40, 3600), None, "session", "40%"),
+            # A limit that agy turned off has no usage to show.
+            ({"disabled": True}, reading(95, 3600), "session", "N/A"),
+            (reading(95, 3600), {"disabled": True}, "saved", "N/A"),
+        ):
+            for age in (10, 590, 610, 172800):
+                old = winner == "saved" and age > 600 and expected != "N/A"
+                with self.subTest(session=session, saved=saved, age=age):
+                    self.assertEqual(
+                        (expected + (" ⌛" if old else ""),) * 2,
+                        self._apply(age, dict.fromkeys(("gemini-weekly", "gemini-5h"), saved),
+                                    dict.fromkeys(("gemini-weekly", "gemini-5h"), session)),
+                    )
 
     def test_saved_usage_is_dropped_once_its_limit_has_reset(self):
         passed = datetime.fromtimestamp(time.time() - 40, timezone.utc).isoformat()
@@ -837,6 +862,31 @@ class CacheAgeTest(unittest.TestCase):
             {"gemini-weekly": {"remaining_fraction": 0.9}}, model="Gemini 4 Argon (High)",
         )
         self.assertEqual("10%", weekly)
+
+
+class RefreshIntervalTest(unittest.TestCase):
+    def test_quota_is_checked_every_five_minutes_and_not_sooner_after_a_failure(self):
+        for state, spawned in (
+            ({"ts": -290}, 0), ({"ts": -310}, 1),
+            ({"ts": -900, "retry_after": 10}, 0), ({"ts": -900, "retry_after": -10}, 1),
+        ):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                "XDG_CACHE_HOME": directory, "AGY_STATUSLINE_LIVE_QUOTA": "1",
+            }), patch.object(statusline_engine.subprocess, "Popen") as spawn:
+                cache = statusline_engine._quota_cache_path()
+                cache.parent.mkdir(parents=True)
+                cache.write_text(json.dumps({key: time.time() + value for key, value in state.items()}))
+                statusline_engine.apply_live_quota({})
+                self.assertEqual(spawned, spawn.call_count)
+
+    def test_a_failed_check_waits_as_long_as_a_successful_one(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "XDG_CACHE_HOME": directory, "PATH": directory,
+        }):
+            before = time.time()
+            self.assertEqual(1, statusline_engine.refresh_quota())
+            state = json.loads(statusline_engine._quota_cache_path().read_text())
+            self.assertAlmostEqual(300, state["retry_after"] - before, delta=5)
 
 
 class RefreshLockTest(unittest.TestCase):
@@ -903,7 +953,7 @@ class ClockJumpTest(unittest.TestCase):
             return spawn.call_count, statusline_engine._quota_text(five_hour)
 
     def test_cache_from_the_future_counts_as_too_old(self):
-        self.assertEqual((1, "10%"), self._render_with({"ts": 172800}))
+        self.assertEqual((1, "95% ⌛"), self._render_with({"ts": 172800}))
         self.assertEqual((0, "95%"), self._render_with({"ts": -10}))
 
     def test_retry_delay_from_the_future_is_ignored(self):
