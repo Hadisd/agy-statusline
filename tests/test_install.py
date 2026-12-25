@@ -270,6 +270,30 @@ class InstallEffortStyleTest(unittest.TestCase):
                 os.close(master)
                 os.close(slave)
 
+    def test_fresh_settings_created_private_and_wrapper_allows_cli_overrides(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "fresh"
+            env = {**os.environ, "AGY_CONFIG_DIR": str(target), "AGY_STATUSLINE_LIVE_QUOTA": "0"}
+            subprocess.run(
+                ["bash", str(INSTALLER), "large", "mocha", "dots"],
+                stdin=subprocess.DEVNULL, env=env, capture_output=True, text=True, check=True, timeout=5,
+            )
+            self.assertEqual(0o600, (target / "settings.json").stat().st_mode & 0o777)
+            # Re-running with no existing backups exercises prune_backups on an empty set.
+            subprocess.run(
+                ["bash", str(INSTALLER), "large", "mocha", "dots"],
+                stdin=subprocess.DEVNULL, env=env, capture_output=True, text=True, check=True, timeout=5,
+            )
+            # Overriding --size and --theme through the installed wrapper must take effect.
+            result = subprocess.run(
+                ["bash", str(target / "statusline.sh"), "--size", "micro", "--theme", "dracula", "--no-autoshrink"],
+                input=json.dumps({"model": "Gemini Helium (High)"}),
+                env=env, capture_output=True, text=True, check=True, timeout=3,
+            )
+            self.assertEqual(1, len(result.stdout.splitlines()))
+            # Dracula teal is (139, 233, 253)
+            self.assertIn("\033[38;2;139;233;253m", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

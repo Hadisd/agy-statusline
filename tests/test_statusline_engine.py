@@ -1035,5 +1035,210 @@ class PayloadDumpTest(unittest.TestCase):
             self.assertIn("Gemini Flash", out)
 
 
+class ResetTimestampParsingTest(unittest.TestCase):
+    def test_fractional_seconds_and_zero_times_normalize(self):
+        now = 1800000000.0
+        with patch.object(statusline_engine.time, "time", return_value=now):
+            for stamp in (
+                "2027-01-16T08:00:00.5Z",
+                "2027-01-16T08:00:00.12345Z",
+                "2027-01-16T08:00:00.123456789Z",
+                "2027-01-16T08:00:00.123456789z",
+                "2027-01-16T17:00:00.1234567+09:00",
+            ):
+                with self.subTest(stamp=stamp):
+                    self.assertGreater(statusline_engine._reset_at({"reset_time": stamp}), now)
+                    self.assertNotEqual("", statusline_engine._reset_text({"reset_time": stamp}, "%H:%M"))
+
+            # Go's zero time must normalize to 0.0 just like None/Unix epoch,
+            # so an unused bucket without reset_time cannot beat active usage.
+            self.assertEqual(0.0, statusline_engine._reset_at({"reset_time": "0001-01-01T00:00:00Z"}))
+            payload = {
+                "model": "Gemini Flash",
+                "quota": {"gemini-5h": {"remaining_fraction": 0.4, "reset_time": "0001-01-01T00:00:00Z"}},
+                "_saved_quota": {"gemini-5h": {"remaining_fraction": 1.0}},
+            }
+            _, five_hour = statusline_engine.find_quota_buckets(payload)
+            self.assertEqual("60%", statusline_engine._quota_text(five_hour))
+
+
+class AccountScopedQuotaCacheTest(unittest.TestCase):
+    def test_switching_accounts_ignores_previous_account_cache_and_refreshes(self):
+        now = time.time()
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "XDG_CACHE_HOME": directory, "AGY_STATUSLINE_LIVE_QUOTA": "1",
+        }), patch.object(statusline_engine.subprocess, "Popen") as spawn:
+            acct_a = statusline_engine._account_hash({"email": "alice@example.invalid"})
+            cache = statusline_engine._quota_cache_path()
+            cache.parent.mkdir(parents=True)
+            cache.write_text(json.dumps({
+                "ts": now,
+                "account": acct_a,
+                "quota": {"gemini-5h": {"remaining_fraction": 0.1}},
+            }))
+
+            # Same account uses the fresh cache and doesn't respawn.
+            payload_a = {"model": "Gemini Helium (High)", "email": "Alice@example.invalid", "quota": {"gemini-5h": {"remaining_fraction": 0.9}}}
+            statusline_engine.apply_live_quota(payload_a)
+            _, five_h = statusline_engine.find_quota_buckets(payload_a)
+            self.assertEqual("90%", statusline_engine._quota_text(five_h))
+            spawn.assert_not_called()
+
+            # Different account ignores Account A's quota and triggers an immediate refresh.
+            payload_b = {"model": "Gemini Helium (High)", "email": "bob@example.invalid", "quota": {"gemini-5h": {"remaining_fraction": 0.95}}}
+            statusline_engine.apply_live_quota(payload_b)
+            _, five_h = statusline_engine.find_quota_buckets(payload_b)
+            self.assertEqual("5%", statusline_engine._quota_text(five_h))
+            spawn.assert_called_once()
+            passed_env = spawn.call_args.kwargs["env"]
+            self.assertEqual(statusline_engine._account_hash(payload_b), passed_env["AGY_STATUSLINE_ACCOUNT"])
+
+    def test_refresh_does_not_spawn_during_auth_or_init_and_runs_in_temp_dir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "untrusted"
+            project.mkdir()
+            for state in ("authenticating", "initializing"):
+                with self.subTest(state=state), patch.dict(os.environ, {
+                    "XDG_CACHE_HOME": str(root / "cache"), "AGY_STATUSLINE_LIVE_QUOTA": "1",
+                }), patch.object(statusline_engine.subprocess, "Popen") as spawn:
+                    statusline_engine.apply_live_quota({"agent_state": state})
+                    spawn.assert_not_called()
+
+            # refresh_quota must run `agy` in its own clean temp dir and write 0600 cache.
+            seen_cwd = root / "cwd.txt"
+            agy = root / "agy"
+            usage = json.dumps({"command": {"data": {"groups": [
+                {"name": "Gemini", "buckets": [{"id": "gemini-5h", "remaining_fraction": 0.8}]},
+            ]}}})
+            agy.write_text(
+                f"#!{sys.executable}\nimport os\n"
+                f"open({str(seen_cwd)!r}, 'w').write(os.getcwd())\n"
+                f"print({usage!r})\n"
+            )
+            agy.chmod(0o700)
+            env = {
+                **os.environ,
+                "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                "XDG_CACHE_HOME": str(root / "cache2"),
+            }
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(project)
+                with patch.dict(os.environ, env, clear=True):
+                    self.assertEqual(0, statusline_engine.refresh_quota())
+                    cache = statusline_engine._quota_cache_path()
+                    self.assertEqual(0o600, cache.stat().st_mode & 0o777)
+            finally:
+                os.chdir(old_cwd)
+            self.assertNotEqual(str(project.resolve()), str(Path(seen_cwd.read_text()).resolve()))
+
+
+class ModelEffortAndHeliumTest(unittest.TestCase):
+    def test_helium_and_orchestrator_opus_quota_scoping(self):
+        quota = {
+            "3p-5h": {"remaining_fraction": 0.7},
+            "3p-weekly": {"remaining_fraction": 0.6},
+            "gemini-5h": {"remaining_fraction": 0.9},
+            "gemini-weekly": {"remaining_fraction": 0.8},
+        }
+        for model, want_5h, want_7d in (
+            ("Gemini Helium (High)", "10%", "20%"),
+            ("Helium (XHigh)", "10%", "20%"),
+            ("Orchestrator (Opus)", "30%", "40%"),
+            ("Orchestrator (Claude Opus 5.5)", "30%", "40%"),
+        ):
+            with self.subTest(model=model):
+                w, f = statusline_engine.find_quota_buckets({"model": model, "quota": quota})
+                self.assertEqual(want_5h, statusline_engine._quota_text(f))
+                self.assertEqual(want_7d, statusline_engine._quota_text(w))
+
+    def test_effort_field_fallback_and_empty_style_env(self):
+        with patch.dict(os.environ, {"AGY_STATUSLINE_EFFORT_STYLE": ""}):
+            self.assertEqual(
+                "Gemini Neon ●●●",
+                statusline_engine.get_model_name({"model": {"display_name": "Gemini Neon", "effort": "high"}}),
+            )
+            self.assertEqual(
+                "Gemini Neon ●●●",
+                statusline_engine.get_model_name({"model": {"display_name": "Gemini Neon (High)", "effort": "high"}}),
+            )
+            self.assertEqual(
+                "Orchestrator (Neon)",
+                statusline_engine.get_model_name({"model": {"display_name": "Orchestrator (Neon)", "effort": "high"}}),
+            )
+            self.assertEqual(
+                "unknown",
+                statusline_engine.get_model_name({"model": {"display_name": "", "effort": "high"}}),
+            )
+        with patch.dict(os.environ, {"AGY_STATUSLINE_EFFORT_STYLE": "original"}):
+            self.assertEqual(
+                "Gemini Neon (XHigh)",
+                statusline_engine.get_model_name({"model": {"display_name": "Gemini Neon", "effort": "xhigh"}}),
+            )
+
+
+class LayoutDetailAndSanitizationTest(unittest.TestCase):
+    def test_large_context_window_size_and_task_count(self):
+        plain_unknown = _render("large", {
+            "model": "Gemini Neon (High)",
+            "task_count": 3,
+            "context_window": {"used_percentage": 12.5, "total_input_tokens": 50000, "context_window_size": 0},
+        })[1]
+        self.assertIn("⚙️ Tasks: 3", plain_unknown)
+        self.assertIn("(50.0k tokens)", plain_unknown)
+        self.assertNotIn("0k window", plain_unknown)
+        self.assertNotIn("1.0M window", plain_unknown)
+
+        for size_val, expected in ((1048576, "1.0M window"), (1000000, "1.0M window"), (200000, "200k window")):
+            with self.subTest(size_val=size_val):
+                plain = _render("large", {
+                    "model": "Gemini Neon (High)",
+                    "context_window": {"used_percentage": 10, "context_window_size": size_val},
+                })[1]
+                self.assertIn(expected, plain)
+                self.assertNotIn("Tasks:", plain)
+
+    def test_sanitizes_control_and_escape_sequences_and_clips_cjk_by_width(self):
+        evil_payload = {
+            "model": "Gemini\x1b]52;c;bad\x07\nFlash\r",
+            "cwd": "/tmp/dir\x1b[2J\nline2",
+            "vcs": {"type": "git", "branch": "feat\x1b[31m\nbranch"},
+        }
+        for size in statusline_engine.RENDERERS:
+            with self.subTest(size=size):
+                raw, plain = _render(size, evil_payload)
+                self.assertNotIn("\x1b]52", raw)
+                self.assertNotIn("\x1b[2J", raw)
+                self.assertNotIn("\r", plain)
+                expected_lines = {"micro": 1, "small": 2, "medium": 3, "large": 4}[size]
+                self.assertEqual(expected_lines, len(plain.splitlines()))
+
+        clipped = statusline_engine.format_dir_path("/tmp/프로젝트/아주긴한국어프로젝트이름테스트", max_len=20)
+        self.assertLessEqual(statusline_engine.visible_width(clipped), 20)
+        self.assertEqual(0, statusline_engine.visible_width("\ufe0f"))
+        self.assertEqual(1, statusline_engine.visible_width("a\ufe0e"))
+
+    def test_non_string_cwd_does_not_crash(self):
+        for bad_cwd in (123, ["a"], True):
+            with self.subTest(cwd=bad_cwd):
+                plain = _render("small", {"model": "Gemini Flash", "cwd": bad_cwd, "workspace": {"current_dir": bad_cwd}})[1]
+                self.assertIn("Gemini Flash", plain)
+
+    def test_cli_last_flag_wins_and_theme_aliases_work(self):
+        output = io.StringIO()
+        with patch.dict(os.environ, {"AGY_STATUSLINE_LIVE_QUOTA": "0"}), patch.object(
+            sys, "stdin", io.StringIO(json.dumps({"model": "Gemini Flash"}))
+        ), patch.object(
+            sys, "argv", ["statusline_engine.py", "--size", "large", "--theme", "mocha", "--size", "micro", "--theme", "tn", "--no-autoshrink"]
+        ), redirect_stdout(output):
+            statusline_engine.main()
+        raw = output.getvalue()
+        self.assertEqual(1, len(raw.splitlines()))
+        # tokyo-night teal is (125, 207, 255)
+        self.assertIn("\033[38;2;125;207;255m", raw)
+        statusline_engine.apply_theme(statusline_engine.DEFAULT_THEME)
+
+
 if __name__ == "__main__":
     unittest.main()

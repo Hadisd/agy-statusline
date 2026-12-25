@@ -37,10 +37,11 @@ ENGINE_DEST="$AGY_DIR/statusline_engine.py"
 
 if [ -n "${BASH_SOURCE:-}" ]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  SRC_DIR="$SCRIPT_DIR/scripts"
 else
   SCRIPT_DIR=""
+  SRC_DIR=""
 fi
-SRC_DIR="$SCRIPT_DIR/scripts"
 
 # --- output helpers ---------------------------------------------------------
 err()  { printf '\033[31m%s\033[0m\n' "$*" >&2; }
@@ -274,14 +275,20 @@ shell_quote() {
 
 # Keep the oldest backup (the settings from before the first install) and the
 # newest few; re-running the installer would otherwise pile them up forever.
+# Uses positional params rather than arrays so Bash 3.2 (stock macOS /bin/bash)
+# never trips on `set -u` when no backups exist yet.
 KEEP_BACKUPS=5
 prune_backups() {
-  local backups=() file i
+  set --
+  local file
   for file in "$SETTINGS".backup-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]; do
-    [ -f "$file" ] && backups+=("$file")
+    [ -f "$file" ] && set -- "$@" "$file"
   done
-  for ((i = 1; i < ${#backups[@]} - KEEP_BACKUPS; i++)); do
-    rm -f "${backups[$i]}"
+  [ "$#" -le $((KEEP_BACKUPS + 1)) ] && return 0
+  shift
+  while [ "$#" -gt "$KEEP_BACKUPS" ]; do
+    rm -f "$1"
+    shift
   done
 }
 
@@ -298,6 +305,10 @@ if ! command -v python3 >/dev/null 2>&1; then
   err "python3 is required to run the statusline. Please install it and re-run."
   exit 1
 fi
+if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+  err "python3 3.9+ is required to run the statusline."
+  exit 1
+fi
 ensure_jq
 
 # Check this before touching anything: a file jq can't parse can't be updated.
@@ -310,10 +321,10 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-SRC="$SRC_DIR/awesome-statusline-$MODE.sh"
-ENGINE_SRC="$SRC_DIR/statusline_engine.py"
+SRC="${SRC_DIR:+$SRC_DIR/awesome-statusline-$MODE.sh}"
+ENGINE_SRC="${SRC_DIR:+$SRC_DIR/statusline_engine.py}"
 
-if [ ! -f "$SRC" ] || [ ! -f "$ENGINE_SRC" ]; then
+if [ -z "$SRC_DIR" ] || [ ! -f "$SRC" ] || [ ! -f "$ENGINE_SRC" ]; then
   # No local checkout next to this script (e.g. running via `curl | bash`,
   # where nothing but install.sh itself was ever downloaded) — fetch the
   # two files it needs straight from GitHub instead of requiring a clone.
@@ -330,11 +341,13 @@ WRAPPER_CONTENT="$(cat "$SRC")"
 cp "$ENGINE_SRC" "$ENGINE_DEST"
 
 # Bake the theme and default effort style into the wrapper via portable bash
-# substring substitution (no sed -i, whose -i flag differs between
-# GNU and BSD/macOS).
-WRAPPER_CONTENT="${WRAPPER_CONTENT/--size $MODE \"\$@\"/--size $MODE --theme $THEME \"\$@\"}"
+# substring substitution (no sed -i, whose -i flag differs between GNU and
+# BSD/macOS, and no $'\n' or \" inside ${var/pat/rep}, which Bash 3.2 treats
+# literally).
+NL=$'\n'
+WRAPPER_CONTENT="${WRAPPER_CONTENT/--size $MODE/--size $MODE --theme $THEME}"
 EFFORT_EXPORT="export AGY_STATUSLINE_EFFORT_STYLE=\"\${AGY_STATUSLINE_EFFORT_STYLE:-$EFFORT_STYLE}\""
-WRAPPER_CONTENT="${WRAPPER_CONTENT/exec python3/$EFFORT_EXPORT$'\n'exec python3}"
+WRAPPER_CONTENT="${WRAPPER_CONTENT/exec python3/${EFFORT_EXPORT}${NL}exec python3}"
 printf '%s\n' "$WRAPPER_CONTENT" > "$DEST"
 chmod +x "$DEST" "$ENGINE_DEST"
 
@@ -353,7 +366,10 @@ if [ -s "$SETTINGS" ]; then
 else
   jq -n --arg cmd "$COMMAND" '{statusLine: {type: "command", command: $cmd}}' > "$NEW_SETTINGS"
 fi
-if ! cmp -s "$NEW_SETTINGS" "$SETTINGS"; then
+if [ ! -e "$SETTINGS" ]; then
+  # Match agy's own 0600 permissions when creating settings.json from scratch.
+  (umask 077 && cat "$NEW_SETTINGS" > "$SETTINGS")
+elif ! cmp -s "$NEW_SETTINGS" "$SETTINGS"; then
   # Write into the file rather than replacing it, so a symlink into a dotfiles
   # repo and the file's permissions both survive.
   cat "$NEW_SETTINGS" > "$SETTINGS"

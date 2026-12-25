@@ -14,6 +14,7 @@ than the terminal (see fit_layout()). Run with --selftest to render every
 size x theme combination against representative payloads as a regression check.
 """
 
+import hashlib
 import os
 import sys
 import json
@@ -71,6 +72,13 @@ THEMES: Dict[str, Dict[str, Tuple[int, int, int]]] = {
     },
 }
 DEFAULT_THEME = "mocha"
+_THEME_ALIASES = {
+    "catppuccin": "mocha",
+    "catppuccin-mocha": "mocha",
+    "tokyonight": "tokyo-night",
+    "tn": "tokyo-night",
+    "gruvbox-dark": "gruvbox",
+}
 
 # Mocha's gradient bars were hand-tuned with a punchier mid-stop than a
 # plain midpoint blend would give (e.g. context ramps toward red faster
@@ -109,7 +117,9 @@ get_context_color = get_5h_color = get_7d_color = None
 def apply_theme(name: str) -> None:
     global C_TEAL, C_PINK, C_PEACH, C_GREEN, C_SUBTEXT, C_LAVENDER, C_YELLOW, C_CYAN, C_BLUE, C_RED
     global get_context_color, get_5h_color, get_7d_color
-    theme_key = name if name in THEMES else DEFAULT_THEME
+    norm = name.strip().lower().replace(" ", "-").replace("_", "-")
+    norm = _THEME_ALIASES.get(norm, norm)
+    theme_key = norm if norm in THEMES else DEFAULT_THEME
     theme = THEMES[theme_key]
     C_TEAL = _ansi(theme["teal"])
     C_PINK = _ansi(theme["pink"])
@@ -174,13 +184,25 @@ def _pct_text(pct: float, digits: int = 0) -> str:
     scale = 10 ** digits
     return f"{math.floor(round(max(0.0, pct) * scale, 6)) / scale:.{digits}f}%"
 
+_FRAC_SECONDS_RE = re.compile(r"\.(\d+)(?=[+-]\d{2}:\d{2}|[Zz]|$)")
+
 def _reset_at(bucket: Dict[str, Any]) -> float:
     """Unix time of the bucket's reset, or 0 when agy gives none.
 
-    0 is also what agy sends for a limit you haven't used yet (1970-01-01).
+    0 is also what agy sends for a limit you haven't used yet (1970-01-01 or
+    Go's 0001-01-01). Fractional seconds are normalized to 6 digits so Python
+    3.9/3.10 accept Go's RFC3339Nano timestamps.
     """
     try:
-        return datetime.fromisoformat(bucket["reset_time"].replace("Z", "+00:00")).timestamp()
+        raw = bucket["reset_time"]
+        if not isinstance(raw, str):
+            return 0.0
+        text = raw.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        text = _FRAC_SECONDS_RE.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), text)
+        ts = datetime.fromisoformat(text).timestamp()
+        return ts if ts > 0 else 0.0
     except (KeyError, AttributeError, ValueError, OverflowError, OSError):
         return 0.0
 
@@ -274,12 +296,14 @@ def find_quota_buckets(data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
     # Models (or on Ultra), Argon uses the shared Gemini buckets. An outdated
     # reading may still have the old one, so it takes both to believe it.
     group_hints: List[str] = []
-    if any(name in model_name for name in ("claude", "gpt")):
+    if any(name in model_name for name in ("claude", "gpt")) or (
+        "orchestrator" in model_name and any(name in model_name for name in ("opus", "sonnet"))
+    ):
         group_hints = ["3p", "claude", "gpt"]
     elif "argon" in model_name:
         has_argon = all(any("argon" in key.lower() for key in source) for source in sources)
         group_hints = ["argon"] if has_argon and "ultra" not in str(data.get("plan_tier", "")).lower() else ["gemini"]
-    elif any(name in model_name for name in ("gemini", "orchestrator", "neon", "carbon", "hydrogen", "flash")):
+    elif any(name in model_name for name in ("gemini", "orchestrator", "neon", "carbon", "helium", "hydrogen", "flash")):
         group_hints = ["gemini"]
 
     def pick(keywords: List[str]) -> Dict[str, Any]:
@@ -332,30 +356,54 @@ def parse_usage_json(output: str) -> Dict[str, Any]:
     except (ValueError, LookupError, TypeError, AttributeError):
         return {}
 
+def _account_hash(data: Dict[str, Any]) -> str:
+    email = data.get("email")
+    if isinstance(email, str) and email.strip():
+        return hashlib.sha256(email.strip().lower().encode()).hexdigest()[:16]
+    return ""
+
+def _write_json_private(path: Path, payload: Dict[str, Any], *, indent: Optional[int] = None) -> None:
+    temp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as file:
+            json.dump(payload, file, indent=indent, ensure_ascii=indent is None)
+        temp.replace(path)
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
 def refresh_quota() -> int:
     """Refresh outside the render process, using the CLI's own account/backend."""
     path = _quota_cache_path()
     state = _read_quota_cache()
+    account = os.environ.get("AGY_STATUSLINE_ACCOUNT", "").strip()
     result = 1
     try:
         with tempfile.TemporaryDirectory(prefix="agy-statusline-") as directory:
             response = subprocess.run(
                 ["agy", "--log-file", str(Path(directory) / "usage.log"), "usage", "--json"],
-                capture_output=True, text=True, check=True, timeout=_USAGE_TIMEOUT,
+                cwd=directory, capture_output=True, text=True, check=True, timeout=_USAGE_TIMEOUT,
                 env={**os.environ, "AGY_STATUSLINE_LIVE_QUOTA": "0"},
             )
         quota = parse_usage_json(response.stdout)
         if not quota:
             raise ValueError("no limits in the output of agy usage")
         state = {"quota": quota, "ts": time.time()}
+        if account:
+            state["account"] = account
         result = 0
     except (OSError, ValueError, subprocess.SubprocessError):
+        saved_account = state.get("account") if isinstance(state.get("account"), str) else ""
+        if account and saved_account and saved_account != account:
+            state = {"account": account}
         state["retry_after"] = time.time() + _REFRESH_EVERY
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(f".{os.getpid()}.tmp")
-        temp.write_text(json.dumps(state))
-        temp.replace(path)
+        _write_json_private(path, state)
     except OSError:
         result = 1
     finally:
@@ -371,17 +419,23 @@ def apply_live_quota(data: Dict[str, Any]) -> None:
         return
     state = _read_quota_cache()
     now = time.time()
+    account = _account_hash(data)
+    saved_account = state.get("account") if isinstance(state.get("account"), str) else ""
+    same_account = not (account and saved_account and account != saved_account)
     age = now - state.get("ts", 0)
     if age < 0:
         # Written "in the future": the clock has gone back since. Its real age
         # is unknown, so treat it as too old rather than as fresh for days.
         age = math.inf
-    data["_saved_quota"] = {
-        key: {**bucket, "_stale": age > _STALE_AFTER}
-        for key, bucket in _safe_dict(state.get("quota")).items() if isinstance(bucket, dict)
-    }
-    # A retry_after further off than one interval also means the clock went back.
-    if age < _REFRESH_EVERY or now < state.get("retry_after", 0) <= now + _REFRESH_EVERY:
+    if same_account:
+        data["_saved_quota"] = {
+            key: {**bucket, "_stale": age > _STALE_AFTER}
+            for key, bucket in _safe_dict(state.get("quota")).items() if isinstance(bucket, dict)
+        }
+        # A retry_after further off than one interval also means the clock went back.
+        if age < _REFRESH_EVERY or now < state.get("retry_after", 0) <= now + _REFRESH_EVERY:
+            return
+    if data.get("agent_state") in ("authenticating", "initializing"):
         return
     lock = _quota_cache_path().with_suffix(".lock")
     try:
@@ -398,6 +452,7 @@ def apply_live_quota(data: Dict[str, Any]) -> None:
             [sys.executable, "-I", str(Path(__file__).resolve()), "--refresh-quota"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, start_new_session=True,
+            env={**os.environ, "AGY_STATUSLINE_ACCOUNT": account},
         )
     except OSError:
         lock.unlink(missing_ok=True)
@@ -405,19 +460,10 @@ def apply_live_quota(data: Dict[str, Any]) -> None:
 def save_payload(data: Dict[str, Any]) -> None:
     """Keep the latest payload for debugging (AGY_STATUSLINE_DUMP=1). Readable
     only by you: it includes your email address and conversation title."""
-    path = _quota_cache_path().with_name("payload.json")
-    temp = path.with_suffix(f".{os.getpid()}.tmp")
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as file:
-            json.dump(data, file, indent=2, ensure_ascii=False)
-        temp.replace(path)
+        _write_json_private(_quota_cache_path().with_name("payload.json"), data, indent=2)
     except OSError:
-        try:
-            temp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        pass
 
 def read_stdin_json() -> Dict[str, Any]:
     if not sys.stdin.isatty():
@@ -446,21 +492,41 @@ def _model_text(data: Dict[str, Any]) -> str:
         model = f"{model.get('display_name') or ''} {model.get('id') or ''}"
     return model.lower() if isinstance(model, str) else ""
 
+_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+def _sanitize(text: str) -> str:
+    """Strip terminal escape sequences and control characters from external text."""
+    return _CTRL_RE.sub("", _ESCAPE_RE.sub("", text))
+
+_EFFORT_STYLES = {
+    "dots": {"low": "●○○", "medium": "●●○", "high": "●●●", "xhigh": "●●●+", "max": "●●●⚡"},
+    "bars": {"low": "▰▱▱", "medium": "▰▰▱", "high": "▰▰▰", "xhigh": "▰▰▰+", "max": "▰▰▰⚡"},
+    "minimal": {"low": "L", "medium": "M", "high": "H", "xhigh": "XH", "max": "MAX"},
+}
+_EFFORT_ORIGINAL = {"low": "(Low)", "medium": "(Medium)", "high": "(High)", "xhigh": "(XHigh)", "max": "(Max)"}
+
 def get_model_name(data: Dict[str, Any]) -> str:
     model = data.get("model")
+    effort_field = ""
     if isinstance(model, dict):
+        raw_effort = model.get("effort")
+        if isinstance(raw_effort, str):
+            effort_field = raw_effort.strip().lower()
         model = model.get("display_name") or model.get("id")
-    model_name = model if isinstance(model, str) and model.strip() else "unknown"
-    effort_labels = {
-        "dots": {"low": "●○○", "medium": "●●○", "high": "●●●", "xhigh": "●●●+", "max": "●●●⚡"},
-        "bars": {"low": "▰▱▱", "medium": "▰▰▱", "high": "▰▰▰", "xhigh": "▰▰▰+", "max": "▰▰▰⚡"},
-        "minimal": {"low": "L", "medium": "M", "high": "H", "xhigh": "XH", "max": "MAX"},
-    }.get(os.environ.get("AGY_STATUSLINE_EFFORT_STYLE", "dots").strip().lower())
-    if effort_labels:
-        model_name = re.sub(
-            r"\s*\((low|medium|high|xhigh|max)\)\s*$",
-            lambda match: " " + effort_labels[match.group(1).lower()], model_name, flags=re.IGNORECASE,
-        )
+    cleaned = _sanitize(model).strip() if isinstance(model, str) else ""
+    model_name = cleaned or "unknown"
+    style = (os.environ.get("AGY_STATUSLINE_EFFORT_STYLE") or "dots").strip().lower()
+    effort_labels = _EFFORT_STYLES.get(style)
+    if re.search(r"\s*\((low|medium|high|xhigh|max)\)\s*$", model_name, flags=re.IGNORECASE):
+        if effort_labels:
+            model_name = re.sub(
+                r"\s*\((low|medium|high|xhigh|max)\)\s*$",
+                lambda match: " " + effort_labels[match.group(1).lower()], model_name, flags=re.IGNORECASE,
+            )
+    elif cleaned and effort_field in _EFFORT_ORIGINAL and not _is_orchestrator(data):
+        label = effort_labels[effort_field] if effort_labels else _EFFORT_ORIGINAL[effort_field]
+        model_name = f"{model_name} {label}"
     return model_name
 
 def _is_orchestrator(data: Dict[str, Any]) -> bool:
@@ -484,22 +550,50 @@ def _format_model_name(data: Dict[str, Any], *, size: str) -> str:
     return name
 
 def _clip(text: str, max_len: int) -> str:
-    return text if len(text) <= max_len else text[:max_len - 1].rstrip() + "…"
+    if max_len <= 0 or visible_width(text) <= max_len:
+        return text
+    if max_len == 1:
+        return "…"
+    out: List[str] = []
+    width = 0
+    previous = 0
+    budget = max_len - 1
+    for char in text:
+        if char == "\ufe0f":
+            if previous == 1:
+                if width + 1 > budget:
+                    break
+                width += 1
+                previous = 2
+            out.append(char)
+            continue
+        if unicodedata.combining(char) or unicodedata.category(char) in ("Mn", "Me", "Cf"):
+            out.append(char)
+            continue
+        cw = 2 if unicodedata.east_asian_width(char) in "WF" else 1
+        if width + cw > budget:
+            break
+        out.append(char)
+        width += cw
+        previous = cw
+    return "".join(out).rstrip() + "…"
 
 def format_dir_path(cwd: str, max_len: Optional[int] = None) -> str:
-    home = os.path.expanduser("~")
+    cwd = _sanitize(cwd)
+    home = _sanitize(os.path.expanduser("~"))
     dir_path = "~" if cwd == home else (f"~{cwd[len(home):]}" if cwd.startswith(home + "/") else cwd)
-    if max_len and len(dir_path) > max_len:
+    if max_len and visible_width(dir_path) > max_len:
         parts = [p for p in dir_path.split("/") if p]
-        dir_path = f"…/{'/'.join(parts[-2:])}"
-        if len(dir_path) > max_len:
-            dir_path = f"…/{_clip(parts[-1], max_len - 2)}"
+        if parts:
+            dir_path = f"…/{'/'.join(parts[-2:])}"
+            if visible_width(dir_path) > max_len:
+                dir_path = f"…/{_clip(parts[-1], max_len - 2)}"
     return dir_path
 
 def resolve_execution_mode(data: Dict[str, Any]) -> str:
     """agy's permission mode in lower case; "" is request review."""
     mode = data.get("cycle_mode")
-    return mode.strip().lower() if isinstance(mode, str) else ""
+    return _sanitize(mode).strip().lower() if isinstance(mode, str) else ""
 
 def format_git_sync(counts: Dict[str, int]) -> str:
     return "".join(f" {C_CYAN}{arrow}{counts[key]}{RESET}" for key, arrow in (("ahead", "↑"), ("behind", "↓")) if counts.get(key))
@@ -695,19 +789,42 @@ def _usage_line(data: Dict[str, Any], *, size: str, tight: int) -> str:
         _banked_resets(data, size=size),
     ]))
 
+def _vcs_fallback(data: Dict[str, Any]) -> Tuple[str, Dict[str, int], str]:
+    """Fallback to agy's vcs field for --remote-agent sessions or non-git VCS."""
+    vcs = _safe_dict(data.get("vcs"))
+    raw_branch = vcs.get("branch")
+    branch = _sanitize(raw_branch).strip() if isinstance(raw_branch, str) else ""
+    if not branch:
+        return "", dict(_NO_GIT_COUNTS), ""
+    dirty = vcs.get("dirty")
+    if dirty is True:
+        return branch, dict(_NO_GIT_COUNTS), "📝"
+    if dirty is False:
+        return branch, dict(_NO_GIT_COUNTS), f"{C_GREEN}✅{RESET}"
+    return branch, dict(_NO_GIT_COUNTS), ""
+
 def _workspace(data: Dict[str, Any]) -> Tuple[str, Tuple[str, Dict[str, int], str]]:
     """(cwd, git status), kept on `data` so refitting doesn't rerun git."""
     if "_workspace" not in data:
-        cwd = _safe_dict(data.get("workspace")).get("current_dir") or data.get("cwd") or os.getcwd()
+        raw_cwd = _safe_dict(data.get("workspace")).get("current_dir")
+        if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+            raw_cwd = data.get("cwd")
+        cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd.strip() else os.getcwd()
         # agy sends these states while it still asks whether you trust the
         # folder, and git runs commands named in a repo's own settings.
         untrusted = data.get("agent_state") in ("authenticating", "initializing")
-        git = ("", dict(_NO_GIT_COUNTS), "") if untrusted else get_git_status(cwd)
+        if untrusted:
+            git = ("", dict(_NO_GIT_COUNTS), "")
+        else:
+            git = get_git_status(cwd)
+            if not git[0]:
+                git = _vcs_fallback(data)
         data["_workspace"] = (cwd, git)
     return data["_workspace"]
 
 def _branch_label(branch: str, tight: int) -> str:
-    return _clip(branch, 20) if tight >= 2 else branch
+    clean = _sanitize(branch)
+    return _clip(clean, 20) if tight >= 2 else clean
 
 def _branch_disp(branch: str, counts: Dict[str, int], tight: int) -> str:
     return f"{C_GREEN}🌿({_branch_label(branch, tight)}){RESET}{format_git_sync(counts)}" if branch else ""
@@ -750,7 +867,11 @@ def render_medium(data: Dict[str, Any], tight: int = 0) -> str:
 
     cwd, (branch, counts, dirty_disp) = _workspace(data)
     dir_path = format_dir_path(cwd, max_len=24 if tight >= 2 else 48)
-    line2 = f"📂 {C_SUBTEXT}{dir_path}{RESET} {_branch_disp(branch, counts, tight)}{dirty_disp}"
+    line2 = " ".join(filter(None, [
+        f"📂 {C_SUBTEXT}{dir_path}{RESET}",
+        _branch_disp(branch, counts, tight),
+        dirty_disp,
+    ]))
 
     return _join([f" {sep} ".join(line1), line2, _usage_line(data, size="medium", tight=tight)])
 
@@ -768,7 +889,12 @@ def render_large(data: Dict[str, Any], tight: int = 0) -> str:
     mode_name = "REQUEST REVIEW" if exec_mode in ("", "default") else exec_mode.upper()
     mode_disp = f"🎯 Mode: {mode_color(exec_mode)}{mode_name}{RESET}"
     art_disp = f"📄 Artifacts: {C_LAVENDER}{_num(data.get('artifact_count'))}{RESET}"
-    line1 = f" {sep} ".join([model_disp, state_disp, art_disp, mode_disp])
+    tasks = _num(data.get("task_count"))
+    line1_parts = [model_disp, state_disp, art_disp]
+    if tasks > 0:
+        line1_parts.append(f"⚙️ Tasks: {C_PEACH}{tasks}{RESET}")
+    line1_parts.append(mode_disp)
+    line1 = f" {sep} ".join(line1_parts)
 
     cwd, (branch, counts, dirty_disp) = _workspace(data)
     line2 = f"📂 Workspace: {C_SUBTEXT}{format_dir_path(cwd, max_len=48 if tight else None)}{RESET}"
@@ -780,7 +906,10 @@ def render_large(data: Dict[str, Any], tight: int = 0) -> str:
         if not dirty_disp:
             git_disp = f"🌿 Git: {branch_disp}"
         elif not any((staged, unstaged, untracked, conflicted)):
-            git_disp = f"🌿 Git: {branch_disp} {C_GREEN}✅ Clean{RESET}"
+            if "📝" in dirty_disp:
+                git_disp = f"🌿 Git: {branch_disp} {C_YELLOW}📝 Modified{RESET}"
+            else:
+                git_disp = f"🌿 Git: {branch_disp} {C_GREEN}✅ Clean{RESET}"
         else:
             conflict_part = f", conflicted: {C_RED}{conflicted}{RESET}" if conflicted else ""
             status_label = f"{C_RED}⚠️ Conflict{RESET}" if conflicted else f"{C_YELLOW}📝 Modified{RESET}"
@@ -794,14 +923,22 @@ def render_large(data: Dict[str, Any], tight: int = 0) -> str:
     ctx = _safe_dict(data.get("context_window"))
     ctx_pct = _context_pct(data)
     used_tok = _num(ctx.get("total_input_tokens")) + _num(ctx.get("total_output_tokens"))
-    ctx_size = _num(ctx.get("context_window_size"), 1048576)
+    ctx_size = _num(ctx.get("context_window_size"))
     used_k = f"{used_tok/1000.0:.1f}k" if used_tok > 0 else "0k"
-    size_m = f"{ctx_size/1048576.0:.1f}M" if ctx_size >= 1048576 else f"{ctx_size/1000.0:.0f}k"
+    if ctx_size > 0:
+        if ctx_size >= 1_000_000:
+            denom = 1048576.0 if ctx_size % 1048576 == 0 else 1_000_000.0
+            size_m = f"{ctx_size/denom:.1f}M"
+        else:
+            size_m = f"{ctx_size/1000.0:.0f}k"
+        ctx_detail = f"({used_k} tokens, {size_m} window)"
+    else:
+        ctx_detail = f"({used_k} tokens)"
     # Not "used / size": since 1.5.30 agy's percentage is relative to the
     # auto-compaction limit, so it doesn't equal tokens over window size.
     line3 = (
         f"🧠 Context Window: {_pct_disp(_pct_text(ctx_pct, 1), ctx_pct, get_context_color)} "
-        f"[{generate_bar(ctx_pct, 20, 'ctx')}] ({used_k} tokens, {size_m} window)"
+        f"[{generate_bar(ctx_pct, 20, 'ctx')}] {ctx_detail}"
     )
     # The quota line is already the widest one; this one has room.
     banked = _banked_resets(data, size="large")
@@ -871,10 +1008,11 @@ def visible_width(line: str) -> int:
     previous = 0
     for char in _ANSI_RE.sub("", line):
         if char == "\ufe0f":  # emoji presentation: ⚠, ⚙ and ⏱ widen to 2
-            width += 2 - previous
-            previous = 2
+            if previous == 1:
+                width += 1
+                previous = 2
             continue
-        if unicodedata.combining(char) or unicodedata.category(char) == "Cf":
+        if unicodedata.combining(char) or unicodedata.category(char) in ("Mn", "Me", "Cf"):
             continue
         previous = 2 if unicodedata.east_asian_width(char) in "WF" else 1
         width += previous
@@ -916,6 +1054,8 @@ def _test_bucket_scoping() -> bool:
     """
     cases = [
         ("Gemini 3.8 Flash (High)", "gemini-weekly", "gemini-5h"),
+        ("Gemini Helium (High)", "gemini-weekly", "gemini-5h"),
+        ("Helium (High)", "gemini-weekly", "gemini-5h"),
         ("Gemini 4 Hydrogen (XHigh)", "gemini-weekly", "gemini-5h"),
         ("Gemini 4 Neon (High)", "gemini-weekly", "gemini-5h"),
         ("Gemini 4 Carbon (Medium)", "gemini-weekly", "gemini-5h"),
@@ -923,6 +1063,7 @@ def _test_bucket_scoping() -> bool:
         ("Orchestrator (Neon)", "gemini-weekly", "gemini-5h"),
         ("Orchestrator (Carbon)", "gemini-weekly", "gemini-5h"),
         ("Orchestrator (Argon)", "gemini-weekly", "gemini-5h"),
+        ("Orchestrator (Opus)", "3p-weekly", "3p-5h"),
         ("Claude Sonnet 4.5", "3p-weekly", "3p-5h"),
         ("GPT-5.1 (Medium)", "3p-weekly", "3p-5h"),
     ]
@@ -976,29 +1117,43 @@ def selftest() -> bool:
     return ok
 
 def main():
-    if "--refresh-quota" in sys.argv:
+    args = sys.argv[1:]
+    if "--refresh-quota" in args:
         sys.exit(refresh_quota())
     size = "large"
-    if "--size" in sys.argv:
-        idx = sys.argv.index("--size")
-        if idx + 1 < len(sys.argv):
-            size = sys.argv[idx + 1].lower()
-
     theme = DEFAULT_THEME
-    if "--theme" in sys.argv:
-        idx = sys.argv.index("--theme")
-        if idx + 1 < len(sys.argv):
-            theme = sys.argv[idx + 1].lower()
-    apply_theme(theme.replace(" ", "-").replace("_", "-"))
+    selftest_mode = False
+    no_autoshrink_flag = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--size" and i + 1 < len(args):
+            size = args[i + 1].lower()
+            i += 2
+            continue
+        if arg.startswith("--size="):
+            size = arg.split("=", 1)[1].lower()
+        elif arg == "--theme" and i + 1 < len(args):
+            theme = args[i + 1].lower()
+            i += 2
+            continue
+        elif arg.startswith("--theme="):
+            theme = arg.split("=", 1)[1].lower()
+        elif arg == "--selftest":
+            selftest_mode = True
+        elif arg == "--no-autoshrink":
+            no_autoshrink_flag = True
+        i += 1
+    apply_theme(theme)
 
-    if "--selftest" in sys.argv:
+    if selftest_mode:
         sys.exit(0 if selftest() else 1)
 
     size = canonical_size(size)
     data = read_stdin_json()
     if os.environ.get("AGY_STATUSLINE_DUMP") == "1":
         save_payload(data)
-    autoshrink = "--no-autoshrink" not in sys.argv and os.environ.get("AGY_STATUSLINE_NO_AUTOSHRINK") != "1"
+    autoshrink = not no_autoshrink_flag and os.environ.get("AGY_STATUSLINE_NO_AUTOSHRINK") != "1"
 
     try:
         apply_live_quota(data)

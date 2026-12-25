@@ -276,5 +276,38 @@ class UntrustedRepoTest(unittest.TestCase):
         self.assertFalse(self.ran.exists(), "git used the planted repo's settings")
 
 
+class RemoteVcsFallbackAndSpacingTest(unittest.TestCase):
+    def test_vcs_fallback_renders_for_remote_or_non_git_workspace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = str(Path(directory) / "remote-only")
+            for dirty, small_mark, large_mark in (
+                (True, "📝", "📝 Modified"),
+                (False, "✅", "✅ Clean"),
+                (None, "", ""),
+            ):
+                with self.subTest(dirty=dirty):
+                    vcs = {"type": "git", "branch": "feat/remote"}
+                    if dirty is not None:
+                        vcs["dirty"] = dirty
+                    payload = {"model": "Gemini Flash", "cwd": missing, "vcs": vcs}
+                    medium = re.sub(r"\x1b\[[0-9;]*[mK]", "", statusline_engine.render_medium(dict(payload)))
+                    large = re.sub(r"\x1b\[[0-9;]*[mK]", "", statusline_engine.render_large(dict(payload)))
+                    if small_mark:
+                        self.assertIn(f"🌿(feat/remote) {small_mark}", medium)
+                        self.assertIn(f"🌿 Git: feat/remote {large_mark}", large)
+                    else:
+                        self.assertIn("🌿(feat/remote)", medium)
+                        self.assertNotIn("✅", medium)
+                        self.assertNotIn("📝", medium)
+                        self.assertNotIn("Clean", large)
+                        self.assertNotIn("Modified", large)
+                    if dirty is True:
+                        self.assertNotIn("Clean", large)
+
+            # Medium line 2 has no trailing space outside a repo.
+            medium_plain = re.sub(r"\x1b\[[0-9;]*[mK]", "", statusline_engine.render_medium({"cwd": missing}))
+            self.assertFalse(medium_plain.splitlines()[1].endswith(" "))
+
+
 if __name__ == "__main__":
     unittest.main()
