@@ -12,6 +12,7 @@ from pathlib import Path
 
 
 INSTALLER = Path(__file__).resolve().parents[1] / "install.sh"
+BASH = os.environ.get("AGY_TEST_BASH", "bash")
 
 
 def _open_terminal():
@@ -44,7 +45,7 @@ class InstallEffortStyleTest(unittest.TestCase):
                 for style, labels in styles.items():
                     with self.subTest(size=size, style=style):
                         subprocess.run(
-                            ["bash", str(INSTALLER), size, "dracula", style],
+                            [BASH, str(INSTALLER), size, "dracula", style],
                             stdin=subprocess.DEVNULL, env=env, capture_output=True,
                             text=True, check=True, timeout=5,
                         )
@@ -53,14 +54,14 @@ class InstallEffortStyleTest(unittest.TestCase):
                         self.assertEqual(f"bash {target / 'statusline.sh'}", settings["statusLine"]["command"])
                         for level, label in zip(("Low", "Medium", "High", "XHigh", "Max"), labels):
                             result = subprocess.run(
-                                ["bash", str(target / "statusline.sh"), "--no-autoshrink"],
+                                [BASH, str(target / "statusline.sh"), "--no-autoshrink"],
                                 input=json.dumps({"model": f"Gemini 4 Argon ({level})"}),
                                 env=env, capture_output=True, text=True, check=True, timeout=3,
                             )
                             self.assertIn(f"Gemini 4 Argon {label}", result.stdout)
                             self.assertNotIn("🔥", result.stdout)
                         result = subprocess.run(
-                            ["bash", str(target / "statusline.sh"), "--no-autoshrink"],
+                            [BASH, str(target / "statusline.sh"), "--no-autoshrink"],
                             input=json.dumps({"model": "Gemini 4 Argon (Medium)"}),
                             env={**env, "AGY_STATUSLINE_EFFORT_STYLE": "text"},
                             capture_output=True, text=True, check=True, timeout=3,
@@ -72,13 +73,13 @@ class InstallEffortStyleTest(unittest.TestCase):
             target = Path(directory) / "config"
             env = {**os.environ, "AGY_CONFIG_DIR": str(target)}
             subprocess.run(
-                ["bash", str(INSTALLER), "micro", "mocha"],
+                [BASH, str(INSTALLER), "micro", "mocha"],
                 stdin=subprocess.DEVNULL, env=env, capture_output=True, check=True, timeout=5,
             )
             wrapper = (target / "statusline.sh").read_text()
             self.assertIn("AGY_STATUSLINE_EFFORT_STYLE:-dots", wrapper)
             result = subprocess.run(
-                ["bash", str(INSTALLER), "micro", "mocha", "invalid"],
+                [BASH, str(INSTALLER), "micro", "mocha", "invalid"],
                 stdin=subprocess.DEVNULL, env=env, capture_output=True, text=True, timeout=5,
             )
             self.assertNotEqual(0, result.returncode)
@@ -87,7 +88,7 @@ class InstallEffortStyleTest(unittest.TestCase):
 
     def _install(self, target):
         return subprocess.run(
-            ["bash", str(INSTALLER), "micro", "mocha", "dots"], stdin=subprocess.DEVNULL,
+            [BASH, str(INSTALLER), "micro", "mocha", "dots"], stdin=subprocess.DEVNULL,
             env={**os.environ, "AGY_CONFIG_DIR": str(target)}, capture_output=True, text=True, timeout=5,
         )
 
@@ -171,14 +172,14 @@ class InstallEffortStyleTest(unittest.TestCase):
             for size in ("micro", "small", "medium", "large"):
                 config, cache = root / size, root / size / "cache"
                 subprocess.run(
-                    ["bash", str(INSTALLER), size, "mocha", "dots"], stdin=subprocess.DEVNULL,
+                    [BASH, str(INSTALLER), size, "mocha", "dots"], stdin=subprocess.DEVNULL,
                     env={**os.environ, "AGY_CONFIG_DIR": str(config)}, capture_output=True, check=True, timeout=5,
                 )
                 for python_path in (".", ":/nonexistent"):
                     with self.subTest(size=size, python_path=python_path):
                         shutil.rmtree(cache, ignore_errors=True)
                         result = subprocess.run(
-                            ["bash", str(config / "statusline.sh")], input='{"model": "Gemini Flash"}', cwd=project,
+                            [BASH, str(config / "statusline.sh")], input='{"model": "Gemini Flash"}', cwd=project,
                             env={
                                 **os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                                 "PYTHONPATH": python_path, "XDG_CACHE_HOME": str(cache),
@@ -212,7 +213,7 @@ class InstallEffortStyleTest(unittest.TestCase):
 
             try:
                 with subprocess.Popen(
-                    ["bash"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    [BASH], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, env=env, pass_fds=(slave,),
                     preexec_fn=attach_terminal,
                 ) as process:
@@ -250,7 +251,7 @@ class InstallEffortStyleTest(unittest.TestCase):
 
             try:
                 with subprocess.Popen(
-                    ["bash"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    [BASH], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, env=env, pass_fds=(slave,),
                     preexec_fn=attach_terminal,
                 ) as process:
@@ -275,18 +276,18 @@ class InstallEffortStyleTest(unittest.TestCase):
             target = Path(directory) / "fresh"
             env = {**os.environ, "AGY_CONFIG_DIR": str(target), "AGY_STATUSLINE_LIVE_QUOTA": "0"}
             subprocess.run(
-                ["bash", str(INSTALLER), "large", "mocha", "dots"],
+                [BASH, str(INSTALLER), "large", "mocha", "dots"],
                 stdin=subprocess.DEVNULL, env=env, capture_output=True, text=True, check=True, timeout=5,
             )
             self.assertEqual(0o600, (target / "settings.json").stat().st_mode & 0o777)
             # Re-running with no existing backups exercises prune_backups on an empty set.
             subprocess.run(
-                ["bash", str(INSTALLER), "large", "mocha", "dots"],
+                [BASH, str(INSTALLER), "large", "mocha", "dots"],
                 stdin=subprocess.DEVNULL, env=env, capture_output=True, text=True, check=True, timeout=5,
             )
             # Overriding --size and --theme through the installed wrapper must take effect.
             result = subprocess.run(
-                ["bash", str(target / "statusline.sh"), "--size", "micro", "--theme", "dracula", "--no-autoshrink"],
+                [BASH, str(target / "statusline.sh"), "--size", "micro", "--theme", "dracula", "--no-autoshrink"],
                 input=json.dumps({"model": "Gemini Helium (High)"}),
                 env=env, capture_output=True, text=True, check=True, timeout=3,
             )

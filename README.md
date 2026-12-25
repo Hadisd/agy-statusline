@@ -47,7 +47,7 @@ Restart `agy` afterward. Re-running swaps the previous install and keeps your ot
 
 ## What it shows
 
-✋ a tool call waiting for your approval, including one from a subagent · 🤖 model (`🎼` for Orchestrator, compact in `micro`/`small`/`medium`, e.g., `🎼 Orchestrator · Neon`) · 🎯 permission mode (plan/accept-edits; `large` also names Auto and Request review) · 📂 path · 🌿 git branch + dirty status · 📄/⚙️ artifact & task counts · 🧠 context window · 5H/7D quota bars with the time or day they reset (scoped to the active model's group) · ⚠️ once any of those crosses 90% · 🎫 banked quota resets you hold (not in `micro`; green once one can be used now).
+✋ a tool call waiting for your approval, including one from a subagent · 🤖 model (`🎼` for Orchestrator, compact in `micro`/`small`/`medium`, e.g., `🎼 Orchestrator · Neon`) · 🎯 permission mode (plan/accept-edits; `large` also names Auto and Request review) · 📂 path · 🌿 git branch + dirty status · 📄/⚙️ artifact & task counts · 🧠 context window · 5H/7D quota bars with the time or day they reset (7D switches to `HH:MM` inside 24h; scoped to the active model's group) · ⚠️ once any of those crosses 90% · 🎫 banked quota resets you hold (not in `micro`; green once one can be used now, `⏳` / expiry time within 24h).
 
 Choose an effort style during installation:
 
@@ -120,4 +120,4 @@ Remove `statusLine` from `~/.gemini/antigravity-cli/settings.json` (backup exist
 
 ## Thanks
 
-Forked from [AwesomeJun/CC-statusline](https://github.com/AwesomeJun/CC-statusline) and rewritten for Antigravity's own (undocumented) statusline payload. Thanks to [AwesomeJun](https://github.com/AwesomeJun) for the original layout and installer design this was built on.
+Forked from [AwesomeJun/CC-statusline](https://github.com/AwesomeJun/CC-statusline) and rewritten for [Antigravity CLI's statusline payload](https://antigravity.google/docs/cli/statusline). Thanks to [AwesomeJun](https://github.com/AwesomeJun) for the original layout and installer design this was built on.

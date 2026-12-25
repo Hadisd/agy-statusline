@@ -22,10 +22,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - run: bash --version && bash -n install.sh
       - run: python3 scripts/statusline_engine.py --selftest
       - run: python3 -m unittest discover -s tests -v
+      - name: Verify installer on stock macOS /bin/bash (3.2)
+        if: runner.os == 'macOS'
+        run: /bin/bash --version && /bin/bash -n install.sh && AGY_TEST_BASH=/bin/bash python3 -m unittest tests/test_install.py -v

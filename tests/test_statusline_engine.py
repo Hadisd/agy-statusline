@@ -461,21 +461,37 @@ class ResetTimeTest(unittest.TestCase):
 
     def test_nothing_on_screen_goes_out_of_date_while_idle(self):
         # agy redraws only when something happens, so an idle screen can be hours old.
-        reset = int(time.time()) + 4 * 3600
-        iso = datetime.fromtimestamp(reset, timezone.utc).isoformat()
+        reset_5h = int(time.time()) + 4 * 3600
+        reset_7d = int(time.time()) + 3 * 86400
+        iso_5h = datetime.fromtimestamp(reset_5h, timezone.utc).isoformat()
+        iso_7d = datetime.fromtimestamp(reset_7d, timezone.utc).isoformat()
         for size in statusline_engine.RENDERERS:
             with self.subTest(size=size):
                 early, late = (
                     _render(size, {"model": "Gemini Flash", "quota": {
-                        key: {"remaining_fraction": 0.5, "reset_time": iso, "reset_in_seconds": left}
-                        for key in ("gemini-5h", "gemini-weekly")
+                        "gemini-5h": {"remaining_fraction": 0.5, "reset_time": iso_5h, "reset_in_seconds": left},
+                        "gemini-weekly": {"remaining_fraction": 0.5, "reset_time": iso_7d, "reset_in_seconds": left + 3 * 86400},
                     }})[1] for left in (4 * 3600, 3 * 3600)
                 )
                 self.assertEqual(early, late)
                 self.assertNotRegex(early, r"\d\d:\d\d:\d\d")
                 if size != "micro":
-                    self.assertIn(time.strftime("(%H:%M)", time.localtime(reset)), early)
-                    self.assertIn(time.strftime("(%a)", time.localtime(reset)), early)
+                    self.assertIn(time.strftime("(%H:%M)", time.localtime(reset_5h)), early)
+                    self.assertIn(time.strftime("(%a)", time.localtime(reset_7d)), early)
+
+    def test_weekly_reset_within_24h_shows_clock_time_instead_of_weekday(self):
+        now = 1800000000.0
+        soon = now + 3 * 3600
+        later = now + 2 * 86400
+        with patch.object(statusline_engine.time, "time", return_value=now):
+            self.assertEqual(
+                time.strftime("%H:%M", time.localtime(soon)),
+                statusline_engine._reset_text({"reset_time": datetime.fromtimestamp(soon, timezone.utc).isoformat()}, "%a"),
+            )
+            self.assertEqual(
+                time.strftime("%a", time.localtime(later)),
+                statusline_engine._reset_text({"reset_time": datetime.fromtimestamp(later, timezone.utc).isoformat()}, "%a"),
+            )
 
     def test_unused_quota_group_renders_without_a_reset_day(self):
         # agy's /usage reports a group nobody has used yet with an epoch reset.
@@ -612,6 +628,44 @@ class BankedResetsTest(unittest.TestCase):
                 with self.subTest(banked=banked, size=size):
                     payload = {"model": "Gemini 4 Hydrogen (High)", "banked_resets": banked}
                     self.assertNotIn("🎫", _render(size, payload)[1])
+
+    def test_expiring_soon_banked_resets_show_warning(self):
+        now = 1800000000.0
+        exp_soon = now + 6 * 3600
+        exp_later = now + 48 * 3600
+        exp_hhmm = time.strftime("%H:%M", time.localtime(exp_soon))
+        with patch.object(statusline_engine.time, "time", return_value=now):
+            usable_soon = {
+                "model": "Gemini 4 Hydrogen (High)",
+                "banked_resets": {
+                    "total_remaining": 2, "claimable_count": 1,
+                    "soonest_expire_time": datetime.fromtimestamp(exp_soon, timezone.utc).isoformat(),
+                },
+            }
+            self.assertIn("🎫2⏳", _render("small", usable_soon)[1])
+            self.assertIn("🎫 2 resets ⏳", _render("medium", usable_soon)[1])
+            self.assertIn(f"🎫 2 resets (1 usable, exp {exp_hhmm})", _render("large", usable_soon)[1])
+
+            held_soon = {
+                "model": "Gemini 4 Hydrogen (High)",
+                "banked_resets": {
+                    "total_remaining": 1, "claimable_count": 0,
+                    "soonest_expire_time": datetime.fromtimestamp(exp_soon, timezone.utc).isoformat(),
+                },
+            }
+            yellow = statusline_engine.BOLD + statusline_engine.C_YELLOW
+            self.assertIn(f"{yellow}🎫1⏳{statusline_engine.RESET}", _render("small", held_soon)[0])
+            self.assertIn(f"🎫 1 reset (exp {exp_hhmm})", _render("large", held_soon)[1])
+
+            later = {
+                "model": "Gemini 4 Hydrogen (High)",
+                "banked_resets": {
+                    "total_remaining": 1, "claimable_count": 0,
+                    "soonest_expire_time": datetime.fromtimestamp(exp_later, timezone.utc).isoformat(),
+                },
+            }
+            self.assertNotIn("⏳", _render("small", later)[1])
+            self.assertNotIn("exp ", _render("large", later)[1])
 
 
 class UsageJsonAndDisabledQuotaTest(unittest.TestCase):

@@ -186,33 +186,46 @@ def _pct_text(pct: float, digits: int = 0) -> str:
 
 _FRAC_SECONDS_RE = re.compile(r"\.(\d+)(?=[+-]\d{2}:\d{2}|[Zz]|$)")
 
-def _reset_at(bucket: Dict[str, Any]) -> float:
-    """Unix time of the bucket's reset, or 0 when agy gives none.
+def _parse_iso_time(raw: Any) -> float:
+    """Parse an RFC3339 timestamp to Unix seconds, or 0.0 when missing/epoch.
 
-    0 is also what agy sends for a limit you haven't used yet (1970-01-01 or
-    Go's 0001-01-01). Fractional seconds are normalized to 6 digits so Python
-    3.9/3.10 accept Go's RFC3339Nano timestamps.
+    Fractional seconds are normalized to 6 digits so Python 3.9/3.10 accept
+    Go's RFC3339Nano timestamps.
     """
+    if not isinstance(raw, str):
+        return 0.0
     try:
-        raw = bucket["reset_time"]
-        if not isinstance(raw, str):
-            return 0.0
         text = raw.strip()
         if text.endswith(("Z", "z")):
             text = text[:-1] + "+00:00"
         text = _FRAC_SECONDS_RE.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), text)
         ts = datetime.fromisoformat(text).timestamp()
         return ts if ts > 0 else 0.0
-    except (KeyError, AttributeError, ValueError, OverflowError, OSError):
+    except (AttributeError, ValueError, OverflowError, OSError):
         return 0.0
+
+def _reset_at(bucket: Dict[str, Any]) -> float:
+    """Unix time of the bucket's reset, or 0 when agy gives none.
+
+    0 is also what agy sends for a limit you haven't used yet (1970-01-01 or
+    Go's 0001-01-01).
+    """
+    return _parse_iso_time(bucket.get("reset_time")) if isinstance(bucket, dict) else 0.0
 
 def _reset_text(bucket: Dict[str, Any], style: str) -> str:
     """Local time of the bucket's next reset, or "" when none is pending.
 
+    When `style` is "%a" (weekly limit) and the reset is less than 24 hours
+    away, uses "%H:%M" so today's reset isn't confused with next week's.
     A countdown would be wrong most of the time: agy doesn't redraw while idle.
     """
     when = _reset_at(bucket)
-    return time.strftime(style, time.localtime(when)) if when > time.time() else ""
+    now = time.time()
+    if when <= now:
+        return ""
+    if style == "%a" and when - now < 86400:
+        style = "%H:%M"
+    return time.strftime(style, time.localtime(when))
 
 def _quota_used(bucket: Dict[str, Any]) -> Optional[float]:
     """Used percentage, or None when agy doesn't say.
@@ -256,9 +269,9 @@ def _banked_resets(data: Dict[str, Any], *, size: str) -> str:
     """agy's banked quota resets: redeeming one refills a quota group to 100%.
 
     Shown only while you hold one: green once one can be claimed now (agy
-    allows that only past a usage threshold), dimmed until then. Counts are
-    uses: agy sums each reset's remaining uses into both totals. Kept short
-    (expiry lives in /usage) to leave room for the quota bars.
+    allows that only past a usage threshold), dimmed until then. Flags resets
+    expiring within 24 hours with ⏳ (and local expiry time in large). Counts
+    are uses: agy sums each reset's remaining uses into both totals.
     """
     banked = _safe_dict(data.get("banked_resets"))
     total, usable = (
@@ -268,11 +281,21 @@ def _banked_resets(data: Dict[str, Any], *, size: str) -> str:
     held = max(total, usable)
     if not held:
         return ""
-    color = BOLD + C_GREEN if usable else C_SUBTEXT
+    expire_at = _parse_iso_time(banked.get("soonest_expire_time"))
+    now = time.time()
+    expiring_soon = now < expire_at <= now + 86400
+    color = BOLD + C_GREEN if usable else (BOLD + C_YELLOW if expiring_soon else C_SUBTEXT)
     if size == "small":
-        return f"{color}🎫{held}{RESET}"
+        return f"{color}🎫{held}{'⏳' if expiring_soon else ''}{RESET}"
+    if size == "medium":
+        return f"{color}🎫 {held} reset{'s' if held != 1 else ''}{' ⏳' if expiring_soon else ''}{RESET}"
     text = f"{color}🎫 {held} reset{'s' if held != 1 else ''}{RESET}"
-    return text + (f" ({usable} usable)" if usable and size == "large" else "")
+    details = []
+    if usable:
+        details.append(f"{usable} usable")
+    if expiring_soon:
+        details.append(f"exp {time.strftime('%H:%M', time.localtime(expire_at))}")
+    return text + (f" ({', '.join(details)})" if details else "")
 
 def find_quota_buckets(data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Finds the weekly and five-hour quota buckets for the active model's group.
