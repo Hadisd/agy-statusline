@@ -479,13 +479,13 @@ class ResetTimeTest(unittest.TestCase):
                     self.assertIn(time.strftime("(%H:%M)", time.localtime(reset_5h)), early)
                     self.assertIn(time.strftime("(%a)", time.localtime(reset_7d)), early)
 
-    def test_weekly_reset_within_24h_shows_clock_time_instead_of_weekday(self):
+    def test_weekly_reset_within_24h_shows_weekday_and_clock_time(self):
         now = 1800000000.0
         soon = now + 3 * 3600
         later = now + 2 * 86400
         with patch.object(statusline_engine.time, "time", return_value=now):
             self.assertEqual(
-                time.strftime("%H:%M", time.localtime(soon)),
+                time.strftime("%a %H:%M", time.localtime(soon)),
                 statusline_engine._reset_text({"reset_time": datetime.fromtimestamp(soon, timezone.utc).isoformat()}, "%a"),
             )
             self.assertEqual(

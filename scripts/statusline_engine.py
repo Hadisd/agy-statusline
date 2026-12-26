@@ -216,15 +216,16 @@ def _reset_text(bucket: Dict[str, Any], style: str) -> str:
     """Local time of the bucket's next reset, or "" when none is pending.
 
     When `style` is "%a" (weekly limit) and the reset is less than 24 hours
-    away, uses "%H:%M" so today's reset isn't confused with next week's.
-    A countdown would be wrong most of the time: agy doesn't redraw while idle.
+    away, includes "%H:%M" (e.g. "Sun 08:54") so an imminent or tomorrow-morning
+    reset is unambiguous. A countdown would be wrong most of the time: agy
+    doesn't redraw while idle.
     """
     when = _reset_at(bucket)
     now = time.time()
     if when <= now:
         return ""
     if style == "%a" and when - now < 86400:
-        style = "%H:%M"
+        style = "%a %H:%M"
     return time.strftime(style, time.localtime(when))
 
 def _quota_used(bucket: Dict[str, Any]) -> Optional[float]:
