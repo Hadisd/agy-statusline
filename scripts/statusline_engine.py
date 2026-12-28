@@ -517,7 +517,7 @@ def _model_text(data: Dict[str, Any]) -> str:
     return model.lower() if isinstance(model, str) else ""
 
 _ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 def _sanitize(text: str) -> str:
     """Strip terminal escape sequences and control characters from external text."""

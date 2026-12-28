@@ -1261,7 +1261,7 @@ class LayoutDetailAndSanitizationTest(unittest.TestCase):
     def test_sanitizes_control_and_escape_sequences_and_clips_cjk_by_width(self):
         evil_payload = {
             "model": "Gemini\x1b]52;c;bad\x07\nFlash\r",
-            "cwd": "/tmp/dir\x1b[2J\nline2",
+            "cwd": "/tmp/dir\x1b[2J\nline2\x9b2J",
             "vcs": {"type": "git", "branch": "feat\x1b[31m\nbranch"},
         }
         for size in statusline_engine.RENDERERS:
@@ -1270,6 +1270,7 @@ class LayoutDetailAndSanitizationTest(unittest.TestCase):
                 self.assertNotIn("\x1b]52", raw)
                 self.assertNotIn("\x1b[2J", raw)
                 self.assertNotIn("\r", plain)
+                self.assertNotIn("\x9b", raw)  # One-character form of ESC [.
                 expected_lines = {"micro": 1, "small": 2, "medium": 3, "large": 4}[size]
                 self.assertEqual(expected_lines, len(plain.splitlines()))
 
