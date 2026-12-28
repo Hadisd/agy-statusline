@@ -98,15 +98,20 @@ normalize_effort_style() {
   esac
 }
 
+# Containers often run as root and have no sudo.
+as_root() {
+  if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+}
+
 ensure_jq() {
   if ! command -v jq >/dev/null 2>&1; then
     info "jq not found — attempting automatic install…"
     if   command -v brew    >/dev/null 2>&1; then brew install jq
-    elif command -v apt-get >/dev/null 2>&1; then sudo apt-get update && sudo apt-get install -y jq
-    elif command -v dnf     >/dev/null 2>&1; then sudo dnf install -y jq
-    elif command -v yum     >/dev/null 2>&1; then sudo yum install -y jq
-    elif command -v pacman  >/dev/null 2>&1; then sudo pacman -S --noconfirm jq
-    elif command -v apk     >/dev/null 2>&1; then sudo apk add jq
+    elif command -v apt-get >/dev/null 2>&1; then as_root apt-get update && as_root apt-get install -y jq
+    elif command -v dnf     >/dev/null 2>&1; then as_root dnf install -y jq
+    elif command -v yum     >/dev/null 2>&1; then as_root yum install -y jq
+    elif command -v pacman  >/dev/null 2>&1; then as_root pacman -S --noconfirm jq
+    elif command -v apk     >/dev/null 2>&1; then as_root apk add jq
     else
       err "Please install jq manually."
       exit 1
