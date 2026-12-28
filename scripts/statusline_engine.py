@@ -471,8 +471,9 @@ def apply_live_quota(data: Dict[str, Any]) -> None:
         return
     try:
         subprocess.Popen(
-            # -I, as in the wrappers: don't load modules from the project folder.
-            [sys.executable, "-I", str(Path(__file__).resolve()), "--refresh-quota"],
+            # As in the wrappers. -I: don't load modules from the project folder.
+            # -X utf8: agy speaks UTF-8 in any locale.
+            [sys.executable, "-I", "-X", "utf8", str(Path(__file__).resolve()), "--refresh-quota"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, start_new_session=True,
             env={**os.environ, "AGY_STATUSLINE_ACCOUNT": account},

@@ -4,6 +4,7 @@ import os
 import pty
 import shutil
 import subprocess
+import sys
 import tempfile
 import termios
 import time
@@ -194,6 +195,45 @@ class InstallEffortStyleTest(unittest.TestCase):
                         self.assertFalse(ran.exists(), "ran the project's json.py")
                         self.assertTrue(state.exists())
                         self.assertIn("Gemini Flash", result.stdout)
+
+    def test_statusline_is_utf8_in_any_locale(self):
+        # agy sends and expects UTF-8 whatever the locale, e.g. over SSH.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            if shutil.which("localedef"):  # Linux rarely has one ready; macOS does.
+                subprocess.run(
+                    ["localedef", "-i", "en_US", "-f", "ISO-8859-1", str(root / "en_US.ISO8859-1")],
+                    capture_output=True, timeout=20,
+                )
+            env = {
+                **os.environ, "AGY_CONFIG_DIR": str(root / "config"), "AGY_STATUSLINE_LIVE_QUOTA": "0",
+                "LC_ALL": "en_US.ISO8859-1", "LOCPATH": directory,
+            }
+            encoding = subprocess.run(
+                [sys.executable, "-I", "-c", "import sys; print(sys.stdout.encoding)"],
+                env=env, capture_output=True, text=True, check=True, timeout=5,
+            ).stdout.strip().lower()
+            if encoding == "utf-8":
+                self.skipTest("no legacy locale available")
+            repo = root / "한글"
+            subprocess.run(["git", "init", "-b", "main", str(repo)], capture_output=True, check=True, timeout=5)
+            payload = json.dumps({"model": "Gemini Flash", "cwd": str(repo)}, ensure_ascii=False).encode()
+            for size in ("micro", "small", "medium", "large"):
+                with self.subTest(size=size):
+                    subprocess.run(
+                        [BASH, str(INSTALLER), size, "mocha", "dots"],
+                        stdin=subprocess.DEVNULL, env=env, capture_output=True, check=True, timeout=5,
+                    )
+                    result = subprocess.run(
+                        [BASH, str(root / "config" / "statusline.sh"), "--no-autoshrink"],
+                        input=payload, env=env, capture_output=True, timeout=5,
+                    )
+                    self.assertEqual((0, b""), (result.returncode, result.stderr))
+                    output = result.stdout.decode()
+                    self.assertIn("🤖", output)
+                    if size != "micro":
+                        self.assertIn("한글", output)
+                        self.assertIn("main", output)
 
     @unittest.skipUnless(shutil.which("curl"), "piped installer check requires curl")
     def test_piped_installer_prompts_on_terminal_and_saves_choice(self):
