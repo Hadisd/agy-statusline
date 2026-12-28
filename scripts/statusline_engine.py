@@ -649,7 +649,7 @@ def _run_git(cwd: str, *args: str, timeout: float) -> "subprocess.CompletedProce
     # in its git config, and a bare repo hidden in a normal clone.
     return subprocess.run(
         ["git", "-C", cwd, "-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit", *args],
-        capture_output=True, text=True, check=False, timeout=timeout, env=GIT_ENV,
+        capture_output=True, encoding="utf-8", errors="replace", check=False, timeout=timeout, env=GIT_ENV,
     )
 
 def get_git_status(cwd: str) -> Tuple[str, Dict[str, int], str]:
@@ -676,8 +676,9 @@ def get_git_status(cwd: str) -> Tuple[str, Dict[str, int], str]:
         # NOTE: don't .strip() status_raw as a whole — porcelain status codes
         # are fixed two-char columns where a leading space is meaningful
         # (e.g. " M" = unstaged-only); stripping the full string eats that
-        # space off the first line and misclassifies it as staged.
-        status_lines = [l for l in status_raw.splitlines() if l.strip()]
+        # space off the first line and misclassifies it as staged. And not
+        # .splitlines(), which also splits at Unicode line breaks in file names.
+        status_lines = [l for l in status_raw.split("\n") if l.strip()]
         header = status_lines.pop(0) if status_lines and status_lines[0].startswith("## ") else ""
         branch = _parse_git_branch(header)
         ahead = re.search(r"\bahead (\d+)", header)

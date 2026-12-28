@@ -168,6 +168,20 @@ class GitOptionalLocksTest(unittest.TestCase):
             git("add", "f.txt")
             check(1, 0)
 
+    def test_unusual_file_names_do_not_hide_the_branch(self):
+        # With core.quotePath off, git prints names as they are: here one from a
+        # Korean Windows archive (not UTF-8) and one with a Unicode line break.
+        for name in ("한글".encode("cp949"), "a\u2028b".encode()):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as repo:
+                for args in (("init", "-b", "main"), ("config", "core.quotePath", "false")):
+                    subprocess.run(["git", "-C", repo, *args], capture_output=True, check=True, timeout=5)
+                try:
+                    open(os.path.join(os.fsencode(repo), name), "w").close()
+                except OSError:
+                    self.skipTest("this file system only takes UTF-8 names")  # macOS
+                branch, counts, _ = statusline_engine.get_git_status(repo)
+                self.assertEqual(("main", 1), (branch, counts["untracked"]))
+
 
 class SlowRepoTest(unittest.TestCase):
     def test_branch_is_shown_when_git_status_takes_too_long(self):
