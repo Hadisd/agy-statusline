@@ -422,9 +422,6 @@ def refresh_quota() -> int:
             state["account"] = account
         result = 0
     except (OSError, ValueError, subprocess.SubprocessError):
-        saved_account = state.get("account") if isinstance(state.get("account"), str) else ""
-        if account and saved_account and saved_account != account:
-            state = {"account": account}
         state["retry_after"] = time.time() + _REFRESH_EVERY
     try:
         _write_json_private(path, state)
@@ -456,9 +453,11 @@ def apply_live_quota(data: Dict[str, Any]) -> None:
             key: {**bucket, "_stale": age > _STALE_AFTER}
             for key, bucket in _safe_dict(state.get("quota")).items() if isinstance(bucket, dict)
         }
-        # A retry_after further off than one interval also means the clock went back.
-        if age < _REFRESH_EVERY or now < state.get("retry_after", 0) <= now + _REFRESH_EVERY:
-            return
+    # This also applies to another account's numbers: sessions with different
+    # accounts replace each other's, and would refresh nonstop. A retry_after
+    # further off than one interval also means the clock went back.
+    if age < _REFRESH_EVERY or now < state.get("retry_after", 0) <= now + _REFRESH_EVERY:
+        return
     if data.get("agent_state") in ("authenticating", "initializing"):
         return
     lock = _quota_cache_path().with_suffix(".lock")

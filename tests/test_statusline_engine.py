@@ -1117,7 +1117,7 @@ class ResetTimestampParsingTest(unittest.TestCase):
 
 
 class AccountScopedQuotaCacheTest(unittest.TestCase):
-    def test_switching_accounts_ignores_previous_account_cache_and_refreshes(self):
+    def test_switching_accounts_ignores_previous_account_cache_and_refreshes_when_due(self):
         now = time.time()
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
             "XDG_CACHE_HOME": directory, "AGY_STATUSLINE_LIVE_QUOTA": "1",
@@ -1138,11 +1138,16 @@ class AccountScopedQuotaCacheTest(unittest.TestCase):
             self.assertEqual("90%", statusline_engine._quota_text(five_h))
             spawn.assert_not_called()
 
-            # Different account ignores Account A's quota and triggers an immediate refresh.
+            # Different account ignores Account A's quota, but waits its turn: two
+            # sessions with different accounts would otherwise refresh nonstop.
             payload_b = {"model": "Gemini Helium (High)", "email": "bob@example.invalid", "quota": {"gemini-5h": {"remaining_fraction": 0.95}}}
             statusline_engine.apply_live_quota(payload_b)
             _, five_h = statusline_engine.find_quota_buckets(payload_b)
             self.assertEqual("5%", statusline_engine._quota_text(five_h))
+            spawn.assert_not_called()
+
+            cache.write_text(json.dumps({"ts": now - statusline_engine._REFRESH_EVERY - 1, "account": acct_a, "quota": {}}))
+            statusline_engine.apply_live_quota(payload_b)
             spawn.assert_called_once()
             passed_env = spawn.call_args.kwargs["env"]
             self.assertEqual(statusline_engine._account_hash(payload_b), passed_env["AGY_STATUSLINE_ACCOUNT"])
